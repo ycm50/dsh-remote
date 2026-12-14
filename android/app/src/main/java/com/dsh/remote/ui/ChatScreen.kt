@@ -56,6 +56,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -71,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.dsh.remote.data.AttachmentKind
+import com.dsh.remote.data.DeliverableFile
 import com.dsh.remote.data.Message
 import com.dsh.remote.data.MessageImage
 import com.dsh.remote.data.PendingAttachment
@@ -121,16 +123,19 @@ fun ChatScreen(app: RemoteApp) {
     }
     val streamingText = app.streamingText
     val itemCount = chatItems.size + (if (streamingText != null) 1 else 0)
+    // 交付文件区块固定排在消息流末尾；没有文件时不占位。
+    val hasDeliverables = app.deliverables.isNotEmpty()
+    val totalCount = itemCount + (if (hasDeliverables) 1 else 0)
     val streamTick = (streamingText?.length ?: 0) / 120
-    LaunchedEffect(itemCount, streamTick) {
-        if (itemCount > 0) {
-            val target = itemCount - 1
-            if (itemCount - lastCount > 2) {
+    LaunchedEffect(totalCount, streamTick) {
+        if (totalCount > 0) {
+            val target = totalCount - 1
+            if (totalCount - lastCount > 2) {
                 listState.scrollToItem(target)
             } else {
                 listState.animateScrollToItem(target)
             }
-            lastCount = itemCount
+            lastCount = totalCount
         }
     }
 
@@ -166,6 +171,9 @@ fun ChatScreen(app: RemoteApp) {
                     }
                 },
                 actions = {
+                    TextButton(onClick = { app.refreshDeliverables(force = true) }) {
+                        Text("刷新")
+                    }
                     if (session.running) {
                         TextButton(onClick = { app.stop() }) {
                             Text("停止", color = MaterialTheme.colorScheme.error)
@@ -206,7 +214,7 @@ fun ChatScreen(app: RemoteApp) {
                         CircularProgressIndicator(Modifier.align(Alignment.Center))
                     }
 
-                    chatItems.isEmpty() && streamingText == null -> {
+                    chatItems.isEmpty() && streamingText == null && !hasDeliverables -> {
                         Text(
                             text = "还没有消息，发一条试试。",
                             modifier = Modifier.align(Alignment.Center),
@@ -228,6 +236,11 @@ fun ChatScreen(app: RemoteApp) {
                             if (streamingText != null) {
                                 item(key = "streaming") {
                                     StreamingView(streamingText ?: "")
+                                }
+                            }
+                            if (hasDeliverables) {
+                                item(key = "deliverables") {
+                                    DeliverablesSection(app)
                                 }
                             }
                         }
@@ -937,4 +950,131 @@ private fun AttachmentChip(attachment: PendingAttachment, onRemove: () -> Unit) 
             )
         }
     }
+}
+
+/** 消息流末尾的「交付文件」区块：标题 + 卡片列表。 */
+@Composable
+private fun DeliverablesSection(app: RemoteApp) {
+    val context = LocalContext.current
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "交付文件",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = app.deliverables.size.toString() + " 个",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (app.deliverablesLoading) {
+                Spacer(Modifier.width(8.dp))
+                CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp)
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        for (file in app.deliverables) {
+            DeliverableCard(
+                file = file,
+                downloading = app.isDeliverableDownloading(file.path),
+                opening = app.isDeliverableOpening(file.path),
+                onDownload = { app.downloadDeliverable(context, file) },
+                onOpen = { app.openDeliverable(context, file) },
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+/** 单张交付文件卡片：类型徽标 + 两行文字 + 下载 / 打开；exists=false 时置灰并禁用按钮。 */
+@Composable
+private fun DeliverableCard(
+    file: DeliverableFile,
+    downloading: Boolean,
+    opening: Boolean,
+    onDownload: () -> Unit,
+    onOpen: () -> Unit,
+) {
+    val enabled = file.exists
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)
+                .alpha(if (enabled) 1f else 0.45f),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FileTypeBadge(label = file.badge)
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = file.displayName,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = file.subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            TextButton(onClick = onDownload, enabled = enabled && !downloading) {
+                if (downloading) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                } else {
+                    Text("下载", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            TextButton(onClick = onOpen, enabled = enabled && !opening && !downloading) {
+                if (opening) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                } else {
+                    Text("打开", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
+}
+
+/** 文件类型徽标：40dp 圆角方块 + 扩展名文字，按类型着色（PDF 红底）。 */
+@Composable
+private fun FileTypeBadge(label: String) {
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(badgeColor(label)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            color = Color.White,
+            maxLines = 1,
+        )
+    }
+}
+
+private fun badgeColor(label: String): Color = when (label) {
+    "PDF" -> Color(0xFFC62828)
+    "DOC", "DOCX", "RTF", "TXT", "MD" -> Color(0xFF1565C0)
+    "XLS", "XLSX", "CSV" -> Color(0xFF2E7D32)
+    "PPT", "PPTX" -> Color(0xFFEF6C00)
+    "PNG", "JPG", "JPEG", "WEBP", "GIF", "BMP", "HEIC", "SVG" -> Color(0xFF6A1B9A)
+    "ZIP", "RAR", "7Z", "GZ", "TAR" -> Color(0xFF5D4037)
+    else -> Color(0xFF546E7A)
 }

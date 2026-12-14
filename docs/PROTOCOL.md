@@ -83,6 +83,8 @@
 | POST | `/api/sessions/{id}/messages` | 发消息，body `{"text":"...","mode":"queue","images":[...],"files":[...]}`（`mode` 可省略，`steer` 表示插话），返回 `{"accepted":true}` |
 | POST | `/api/sessions/{id}/cancel` | 停止当前 turn，返回 `{"accepted":true}` |
 | POST | `/api/sessions/{id}/rename` | body `{"title":"新标题"}`，返回 `{"title":"..."}` |
+| GET | `/api/sessions/{id}/deliverables` | `{"files":[{"path","name","description","turn","size","exists","mediaType"}]}`，按 path 去重、最新轮次优先 |
+| GET | `/api/sessions/{id}/file?path=` | 下载该会话的交付文件字节；非本会话交付文件返回 403 |
 | POST | `/api/sessions/{id}/image` | body 为 Message.images 里的一项，返回 `{"mediaType","data"(base64)}` |
 | POST | `/api/sessions/{id}/archive` | body `{"stopActivity":true}`，归档会话；运行中的会话需 `stopActivity` |
 | POST | `/api/sessions/{id}/unarchive` | 取消归档 |
@@ -109,6 +111,16 @@
 - `files`：服务端落盘并生成 receipt，再以 file part 进入消息；任意文件类型。
 - 单文件上限由插件 `maxUploadBytes` 控制（默认 25MB），超过返回 `413 payload-too-large`。
 - 消息回流时附件以文本占位呈现：图片为 `[图片]`，文件为 `[文件]`。
+
+## 交付文件
+
+模型通过 `present` 工具声明的最终文件会记在会话日志里。服务端从完整日志提取，按路径去重后返回：
+
+```json
+{ "files": [{ "path": "A:\\out\\report.pdf", "name": "report.pdf", "description": "最终报告", "turn": 5, "size": 266210, "exists": true, "mediaType": "application/pdf" }] }
+```
+
+下载走 `GET /api/sessions/{id}/file?path=<urlencoded>`，服务端会校验该路径确实出现在本会话的交付文件列表中（防任意文件读取），并以文件原始字节响应。
 
 ## SSE 帧
 

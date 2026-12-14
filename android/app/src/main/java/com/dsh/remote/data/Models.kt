@@ -2,6 +2,7 @@ package com.dsh.remote.data
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 /**
  * 会话，对应协议文档中的 Session。
@@ -262,6 +263,82 @@ data class MessagesPage(
     val hasMore: Boolean = false,
     val cursor: Long = 0L,
 )
+
+/**
+ * 交付文件，对应 GET /api/sessions/{id}/deliverables 返回 files 的一项。
+ * path 是服务端主机上的绝对路径，也是 GET /file?path=… 的参数，同时作为列表唯一键。
+ */
+data class DeliverableFile(
+    val path: String = "",
+    val name: String = "",
+    val description: String = "",
+    val turn: Int = 0,
+    val size: Long = 0L,
+    val exists: Boolean = true,
+    val mediaType: String = "",
+) {
+    /** 展示文件名：优先服务端 name，缺失时从 path 推断。 */
+    val displayName: String
+        get() {
+            val trimmed = name.trim()
+            if (trimmed.isNotEmpty()) return trimmed
+            val fromPath = path.trim().substringAfterLast('/').substringAfterLast('\\')
+            return fromPath.ifBlank { "交付文件" }
+        }
+
+    /** 徽标文字：扩展名大写，最多 4 个字；无扩展名或过长时给 FILE。 */
+    val badge: String
+        get() {
+            val dot = displayName.lastIndexOf('.')
+            if (dot < 0 || dot == displayName.length - 1) return "FILE"
+            val extension = displayName.substring(dot + 1).uppercase(Locale.US)
+            return if (extension.length <= 4) extension else "FILE"
+        }
+
+    val sizeLabel: String
+        get() = when {
+            size <= 0L -> "大小未知"
+            size < 1024L -> size.toString() + " B"
+            size < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", size / 1024.0)
+            size < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", size / (1024.0 * 1024.0))
+            else -> String.format(Locale.US, "%.1f GB", size / (1024.0 * 1024.0 * 1024.0))
+        }
+
+    val turnLabel: String
+        get() = if (turn > 0) "第 " + turn.toString() + " 轮" else "轮次未知"
+
+    /** 卡片副标题：description 优先，没有就用「大小 · 第 N 轮」。 */
+    val subtitle: String
+        get() = description.trim().ifBlank { sizeLabel + " · " + turnLabel }
+
+    /** 列表唯一键：path 唯一，缺失时退化。 */
+    val key: String
+        get() = if (path.isNotEmpty()) path else name + "#" + turn.toString()
+
+    companion object {
+        fun fromJson(json: JSONObject): DeliverableFile = DeliverableFile(
+            path = json.optString("path"),
+            name = json.optString("name"),
+            description = json.optString("description"),
+            turn = json.optInt("turn", 0),
+            size = json.optLong("size", 0L),
+            exists = json.optBoolean("exists", true),
+            mediaType = json.optString("mediaType"),
+        )
+
+        fun fromArray(array: JSONArray?): List<DeliverableFile> {
+            if (array == null) return emptyList()
+            val result = ArrayList<DeliverableFile>(array.length())
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val file = fromJson(item)
+                if (file.path.isEmpty()) continue
+                result.add(file)
+            }
+            return result
+        }
+    }
+}
 
 /** 待发送附件的种类：图片走 prompt 的 image part，其余按文件落盘。 */
 enum class AttachmentKind { IMAGE, FILE }

@@ -3,6 +3,7 @@ package com.dsh.remote.net
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
+import com.dsh.remote.data.DeliverableFile
 import com.dsh.remote.data.Message
 import com.dsh.remote.data.MessageImage
 import com.dsh.remote.data.MessagesPage
@@ -14,6 +15,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.ConnectException
 import java.net.HttpURLConnection
@@ -220,6 +222,25 @@ class Api(val info: ConnectionInfo) {
     }
 
     /**
+     * GET /api/sessions/{id}/deliverables：该会话 present 过的交付文件，
+     * 服务端按 path 去重并倒序（最新的在前）。
+     */
+    suspend fun deliverables(id: String): List<DeliverableFile> {
+        val json = request(method = "GET", path = "/api/sessions/" + segment(id) + "/deliverables")
+        return DeliverableFile.fromArray(json.optJSONArray("files"))
+    }
+
+    /**
+     * GET /api/sessions/{id}/file?path=…：取交付文件原始字节（二进制，不走 JSON）。
+     * 不属于该会话交付文件的路径服务端返回 403，文件已被移动返回 404。
+     */
+    suspend fun deliverableBytes(id: String, filePath: String): ByteArray {
+        if (filePath.isEmpty()) throw ApiException(-1, "文件路径为空", ApiException.Kind.OTHER)
+        val path = "/api/sessions/" + segment(id) + "/file?path=" + segment(filePath)
+        return rawRequest(path)
+    }
+
+    /**
      * POST /api/sessions/{id}/image，只取回图片字节（调用方负责解码与按需落盘）。
      * 服务端返回 {mediaType, data}，data 为 base64；data 为空、base64 非法都抛 ApiException。
      */
@@ -299,6 +320,64 @@ class Api(val info: ConnectionInfo) {
         }
     }
 
+    /**
+     * 下载二进制内容：只接受 2xx，错误体按 JSON 解析成中文提示；
+     * 结果超过 MAX_DOWNLOAD_BYTES 直接中止，避免一次把内存吃满。
+     */
+    private suspend fun rawRequest(path: String): ByteArray = withContext(Dispatchers.IO) {
+        val url = try {
+            URL(info.baseUrl + path)
+        } catch (e: IOException) {
+            throw ApiException(0, "地址不合法：" + info.baseUrl, ApiException.Kind.NETWORK)
+        }
+        val conn = try {
+            url.openConnection() as HttpURLConnection
+        } catch (e: IOException) {
+            throw networkFailure(e)
+        }
+        try {
+            conn.requestMethod = "GET"
+            conn.connectTimeout = CONNECT_TIMEOUT_MS
+            conn.readTimeout = READ_TIMEOUT_MS
+            conn.instanceFollowRedirects = true
+            conn.useCaches = false
+            conn.setRequestProperty("Accept", "*/*")
+            conn.setRequestProperty("User-Agent", USER_AGENT)
+            conn.setRequestProperty("Authorization", "Bearer " + info.token)
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val text = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                throw errorFor(code, text)
+            }
+            val declared = conn.contentLengthLong
+            if (declared > MAX_DOWNLOAD_BYTES) {
+                throw ApiException(-1, "文件太大（" + declared.toString() + " 字节），无法下载", ApiException.Kind.OTHER)
+            }
+            val initial = if (declared in 1L..MAX_DOWNLOAD_BYTES) declared.toInt() else 32 * 1024
+            val output = ByteArrayOutputStream(initial)
+            conn.inputStream.use { input ->
+                val buffer = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read.toLong()
+                    if (total > MAX_DOWNLOAD_BYTES) {
+                        throw ApiException(-1, "文件超过下载上限", ApiException.Kind.OTHER)
+                    }
+                    output.write(buffer, 0, read)
+                }
+            }
+            val bytes = output.toByteArray()
+            if (bytes.isEmpty()) throw ApiException(-1, "服务器返回了空文件", ApiException.Kind.OTHER)
+            bytes
+        } catch (e: IOException) {
+            throw networkFailure(e)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun errorFor(code: Int, text: String): ApiException {
         val parsed = try {
             if (text.isBlank()) null else JSONObject(text)
@@ -357,6 +436,8 @@ class Api(val info: ConnectionInfo) {
     companion object {
         private const val CONNECT_TIMEOUT_MS = 8000
         private const val READ_TIMEOUT_MS = 20000
+        /** 单次下载上限（128MB）：手机端全部读进内存后再落盘，超过直接拒绝。 */
+        private const val MAX_DOWNLOAD_BYTES = 128L * 1024L * 1024L
         private const val USER_AGENT = "DshRemote/1.0 (Android); API 1"
     }
 }

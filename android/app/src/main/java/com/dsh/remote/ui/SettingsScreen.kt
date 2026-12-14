@@ -2,6 +2,7 @@ package com.dsh.remote.ui
 
 import android.content.Context
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,6 +25,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -236,6 +238,26 @@ fun SettingsScreen(app: RemoteApp, onClose: () -> Unit) {
 
             HorizontalDivider(Modifier.padding(vertical = 14.dp))
 
+            SectionTitle("发送方式")
+            SendModeOption(
+                title = "队列等待（queue）",
+                selected = app.sendMode == Prefs.SEND_MODE_QUEUE,
+                onSelect = { app.updateSendMode(Prefs.SEND_MODE_QUEUE) },
+            )
+            SendModeOption(
+                title = "插入式（steer）",
+                selected = app.sendMode == Prefs.SEND_MODE_STEER,
+                onSelect = { app.updateSendMode(Prefs.SEND_MODE_STEER) },
+            )
+            Text(
+                text = "排队：等当前回合结束后再处理；插入：立即插入当前回合",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp, top = 2.dp),
+            )
+
+            HorizontalDivider(Modifier.padding(vertical = 14.dp))
+
             SectionTitle("图片")
             InfoRow(
                 label = "缓存占用",
@@ -290,6 +312,22 @@ private fun SectionTitle(text: String) {
         color = MaterialTheme.colorScheme.primary,
         modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
     )
+}
+
+/** 「发送方式」单选行：点整行即切换，切换后立刻写 Prefs。 */
+@Composable
+private fun SendModeOption(title: String, selected: Boolean, onSelect: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onSelect)
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = null)
+        Spacer(Modifier.width(4.dp))
+        Text(text = title, style = MaterialTheme.typography.bodyMedium)
+    }
 }
 
 @Composable

@@ -35,7 +35,7 @@ internal sealed interface MdBlock {
 
     data class Code(val language: String, val code: String) : MdBlock
 
-    data class Table(val rows: List<String>) : MdBlock
+    data class Table(val rows: List<List<String>>) : MdBlock
 
     data object Rule : MdBlock
 }
@@ -96,12 +96,13 @@ internal fun parseMarkdown(source: String): List<MdBlock> {
         }
         if (trimmed.startsWith("|")) {
             flushParagraph()
-            val rows = ArrayList<String>()
+            val rows = ArrayList<List<String>>()
             while (index < lines.size && lines[index].trim().startsWith("|")) {
-                rows.add(lines[index].trim())
+                val cells = splitTableRow(lines[index])
+                if (cells.isNotEmpty() && !isTableSeparator(cells)) rows.add(cells)
                 index += 1
             }
-            blocks.add(MdBlock.Table(rows))
+            if (rows.isNotEmpty()) blocks.add(MdBlock.Table(rows))
             continue
         }
         if (isBulletLine(trimmed)) {
@@ -131,6 +132,16 @@ private fun isBulletLine(line: String): Boolean {
     while (digits < line.length && line[digits] in '0'..'9') digits += 1
     return digits > 0 && digits + 1 < line.length && line[digits] == '.' && line[digits + 1] == ' '
 }
+
+private fun splitTableRow(line: String): List<String> {
+    var text = line.trim()
+    if (text.startsWith("|")) text = text.substring(1)
+    if (text.endsWith("|")) text = text.dropLast(1)
+    return text.split("|").map { it.trim() }
+}
+
+private fun isTableSeparator(cells: List<String>): Boolean =
+    cells.isNotEmpty() && cells.all { cell -> cell.isNotEmpty() && cell.all { it == '-' || it == ':' } }
 
 private fun isRule(line: String): Boolean {
     if (line.length < 3) return false
@@ -257,11 +268,51 @@ fun MarkdownText(
 
                 is MdBlock.Code -> CodeBlockView(block)
 
-                is MdBlock.Table -> MonospaceBlock(block.rows.joinToString("\n").trimEnd())
+                is MdBlock.Table -> MarkdownTableView(block.rows, codeBackground, codeColor)
 
                 is MdBlock.Rule -> androidx.compose.material3.HorizontalDivider(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                 )
+            }
+        }
+    }
+}
+
+/** 渲染 markdown 表格：首行表头加粗、按列宽比例分配、行间细分隔线。 */
+@Composable
+private fun MarkdownTableView(rows: List<List<String>>, codeBackground: Color, codeColor: Color) {
+    if (rows.isEmpty()) return
+    val columns = rows.maxOf { it.size }.coerceAtLeast(1)
+    val weights = remember(rows) {
+        (0 until columns).map { column ->
+            rows.maxOf { row -> row.getOrElse(column) { "" }.length }.coerceIn(4, 28).toFloat()
+        }
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(8.dp),
+    ) {
+        Column(Modifier.padding(vertical = 4.dp)) {
+            rows.forEachIndexed { rowIndex, row ->
+                if (rowIndex > 0) {
+                    androidx.compose.material3.HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                    )
+                }
+                Row(Modifier.fillMaxWidth()) {
+                    for (column in 0 until columns) {
+                        Text(
+                            text = buildInline(row.getOrElse(column) { "" }, codeBackground, codeColor),
+                            modifier = Modifier
+                                .weight(weights[column])
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = if (rowIndex == 0) FontWeight.SemiBold else FontWeight.Normal,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
             }
         }
     }

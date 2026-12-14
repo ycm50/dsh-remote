@@ -13,6 +13,18 @@
         android:theme="@style/Theme.DshRemote"
         android:usesCleartextTraffic="true">
 
+        <!-- 交付文件「打开」：把 getExternalFilesDir("deliverables") 里的缓存文件
+             用 content:// 授权给外部应用（只读、按 URI 临时授权）。 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
