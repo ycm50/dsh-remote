@@ -10,6 +10,10 @@
 2. 手机与电脑同一局域网时，用手机浏览器打开 status.json 里 `urls` 的控制台地址，或打开 Android 客户端 `com.dsh.remote`。
 3. 填写 IP / 端口 / token 即可连接。
 
+## 设置页
+
+DSH 的「设置」左侧会多出一栏「手机遥控」：启停服务、改端口、显示/刷新 token、看当前连接数与手机访问地址。它通过只监听 `127.0.0.1` 的控制端口（默认 `48766`，配置项 `controlPort`）操作插件，不需要重启 DSH。刷新 token 会让旧 token 立即失效。
+
 ## 配置
 
 在 `cordis.patch.yml` 的 `dsh-remote` 行修改，改完重新加载插件生效：
@@ -23,6 +27,8 @@
 | `maxTextChars` | `8000` | 单条消息文本上限（超出截断） |
 | `heartbeatMs` | `25000` | SSE 心跳间隔 |
 | `maxUploadBytes` | 26214400 | 单个附件字节上限（默认 25MB） |
+| `enabled` | true | 插件加载时是否立即启动手机端口 |
+| `controlPort` | 48766 | 设置页使用的本地控制端口（仅 127.0.0.1） |
 | `publicUrl` | 空 | 仅用于展示的对外地址（反代/内网穿透时） |
 
 新建会话（`POST /api/sessions`）不传 `cwd` 时，复用最近一个会话的目录，再退回 DSH 进程工作目录。

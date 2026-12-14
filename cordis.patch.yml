@@ -7,3 +7,5 @@
         port: 48765
         host: 0.0.0.0
         token: ''
+        enabled: true
+        controlPort: 48766
