@@ -39,6 +39,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.dsh.remote.data.Prefs
+import com.dsh.remote.data.QrConnect
 import com.dsh.remote.data.RemoteApp
 import com.dsh.remote.net.ConnectionInfo
 
@@ -58,6 +59,20 @@ fun ConnectScreen(app: RemoteApp) {
 
     val error = localError ?: app.connectError
 
+    val scanQr = rememberQrScanner { raw ->
+        val scanned = QrConnect.parse(raw)
+        if (scanned == null) {
+            localError = "二维码无效：不是 DSH 遥控连接码"
+        } else {
+            host = scanned.host
+            portText = scanned.port.toString()
+            token = scanned.token
+            useHttps = scanned.https
+            localError = null
+            app.clearConnectError()
+        }
+    }
+
     Scaffold { padding ->
         Column(
             modifier = Modifier
@@ -76,7 +91,18 @@ fun ConnectScreen(app: RemoteApp) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { scanQr("扫描二维码") }) {
+                    Text("扫码填入")
+                }
+                Text(
+                    "扫描设置页的二维码，自动填入地址与 Token",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = host,
                 onValueChange = {

@@ -1,10 +1,13 @@
 package com.dsh.remote.data
 
+import android.content.ActivityNotFoundException
 import android.content.ContentResolver
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.compose.runtime.getValue
@@ -13,19 +16,25 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.content.FileProvider
 import com.dsh.remote.net.Api
 import com.dsh.remote.net.ApiException
 import com.dsh.remote.net.ConnectionInfo
 import com.dsh.remote.net.SseClient
+import com.dsh.remote.net.Translator
 import com.dsh.remote.net.decodeImageBytes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
 
@@ -39,6 +48,12 @@ private const val MAX_ATTACHMENTS = 8
 
 /** 图片缓存上限：超过后按加载顺序淘汰最早的，避免长会话把内存吃满。 */
 private const val MAX_CACHED_IMAGES = 40
+
+/** 交付文件刷新节流间隔：SSE 每条 message 帧都可能触发，最多 1 秒打一次接口。 */
+private const val DELIVERABLE_REFRESH_MS = 1000L
+
+/** 回合结束后补刷的延迟：服务端对 deliverables 有 5 秒缓存，立刻刷可能还是旧列表。 */
+private const val DELIVERABLE_SETTLE_MS = 5500L
 
 /** 一次性提示（Snackbar 用），id 保证同文本重复出现也能再次弹出。 */
 data class UiNotice(
@@ -84,6 +99,25 @@ object RemoteApp {
     var showSettings by mutableStateOf(false)
         private set
 
+    /** 发送方式：queue（排队等待）或 steer（插入当前回合），与 Prefs 的 sendMode 同步。 */
+    var sendMode by mutableStateOf(Prefs.SEND_MODE_QUEUE)
+        private set
+
+    /** 翻译引擎：off / bing / google，与 Prefs 的 translateProvider 同步。 */
+    var translateProvider by mutableStateOf(Prefs.TRANSLATE_OFF)
+        private set
+
+    /** 翻译缓存：原文 -> 译文（只在内存中，切换引擎时清空）。 */
+    var translations by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+    private val translationInFlight = HashSet<String>()
+
+    /** 翻译磁盘缓存（filesDir/tmp/translate）的统计。 */
+    var translationCacheBytes by mutableStateOf(0L)
+        private set
+    var translationCacheCount by mutableStateOf(0)
+        private set
+
     // ---------- 工作区 ----------
 
     var workspaces by mutableStateOf<List<Workspace>>(emptyList())
@@ -118,6 +152,13 @@ object RemoteApp {
         private set
     var messagesLoading by mutableStateOf(false)
         private set
+
+    /** 更早的历史是否已经全部加载（跳转到第一轮时按需加载）。 */
+    var historyComplete by mutableStateOf(false)
+        private set
+    var historyLoading by mutableStateOf(false)
+        private set
+
     var streamingText by mutableStateOf<String?>(null)
         private set
     var eventsOnline by mutableStateOf(false)
@@ -133,6 +174,22 @@ object RemoteApp {
     /** 正在读取所选文件（读盘在 IO 线程，期间禁用再次添加）。 */
     var attachmentBusy by mutableStateOf(false)
         private set
+
+    // ---------- 交付文件 ----------
+
+    /** 当前会话的交付文件（服务端已按 path 去重、倒序）。 */
+    var deliverables by mutableStateOf<List<DeliverableFile>>(emptyList())
+        private set
+    var deliverablesLoading by mutableStateOf(false)
+        private set
+    /** 正在「下载」的文件 path，卡片上显示进度圈。 */
+    private val deliverableDownloads = mutableStateMapOf<String, Boolean>()
+    /** 正在为「打开」准备缓存的文件 path，卡片上显示进度圈。 */
+    private val deliverableOpens = mutableStateMapOf<String, Boolean>()
+    private var deliverableLoadToken = 0
+    private var deliverableRefreshJob: Job? = null
+    private var deliverableSettleJob: Job? = null
+    private var lastDeliverableFetch = 0L
 
     // ---------- 消息图片 ----------
 
@@ -245,13 +302,25 @@ object RemoteApp {
         connectError = null
     }
 
-    /** MainActivity 启动时绑定应用上下文，恢复图片偏好并统计磁盘缓存。 */
+    /**
+     * 绑定应用上下文并从 SharedPreferences 重新读入偏好（图片 / 发送方式）。
+     * 每次回到前台都可以调用：发送方式不会因为重启、更新或更换连接而被重置为队列，
+     * 只有用户在设置页切换或清除应用数据才会改变。
+     */
     fun bind(context: Context) {
-        if (appContext != null) return
         val app = context.applicationContext
         appContext = app
-        wifiOnlyImages = Prefs.get(app).wifiOnlyImages()
+        val prefs = Prefs.get(app)
+        wifiOnlyImages = prefs.wifiOnlyImages()
+        sendMode = prefs.sendMode()
+        val provider = prefs.translateProvider()
+        if (provider != translateProvider) {
+            translateProvider = provider
+            translations = emptyMap()
+            preloadTranslations()
+        }
         refreshImageCacheStats()
+        refreshTranslationCacheStats()
     }
 
     /** 设置页「保存并重连」：先断开旧连接（清空列表 / 会话 / 图片内存缓存），再用新参数连接。 */
@@ -263,6 +332,7 @@ object RemoteApp {
     fun openSettings() {
         showSettings = true
         refreshImageCacheStats()
+        refreshTranslationCacheStats()
     }
 
     fun closeSettings() {
@@ -292,10 +362,13 @@ object RemoteApp {
         openSessionId = null
         messages = emptyList()
         messagesLoading = false
+        historyComplete = false
+        historyLoading = false
         streamingText = null
         streamingAttempt = null
         pendingAttachments = emptyList()
         attachmentBusy = false
+        clearDeliverables()
         clearImages()
         clearNotice()
         shownNoticeId = noticeSeq
@@ -416,10 +489,14 @@ object RemoteApp {
         openSessionId = session.id
         currentSession = session
         messages = emptyList()
+        historyComplete = false
+        historyLoading = false
         streamingText = null
         streamingAttempt = null
         clearAttachments()
+        clearDeliverables()
         loadMessages(session.id)
+        loadDeliverables(session.id)
     }
 
     fun closeSession() {
@@ -427,9 +504,12 @@ object RemoteApp {
         currentSession = null
         messages = emptyList()
         messagesLoading = false
+        historyComplete = false
+        historyLoading = false
         streamingText = null
         streamingAttempt = null
         clearAttachments()
+        clearDeliverables()
         messageLoadToken += 1
         refreshSessions()
     }
@@ -451,6 +531,7 @@ object RemoteApp {
                 client.sendMessage(
                     id = sessionId,
                     text = body,
+                    mode = appContext?.let { Prefs.get(it).sendMode() } ?: sendMode,
                     images = attachments.filter { it.kind == AttachmentKind.IMAGE },
                     files = attachments.filter { it.kind == AttachmentKind.FILE },
                 )
@@ -690,6 +771,195 @@ object RemoteApp {
         }
     }
 
+    // ---------- 交付文件 ----------
+
+    /** 卡片上的下载进度圈状态。 */
+    fun isDeliverableDownloading(path: String): Boolean =
+        path.isNotEmpty() && deliverableDownloads[path] == true
+
+    /** 卡片上的「打开」准备状态（正在下载缓存）。 */
+    fun isDeliverableOpening(path: String): Boolean =
+        path.isNotEmpty() && deliverableOpens[path] == true
+
+    /**
+     * 刷新当前会话的交付文件。force=false 时按 DELIVERABLE_REFRESH_MS 节流：
+     * 距上次请求不足 1 秒就延迟到差额时间再发一次，且同时只挂一个待发任务。
+     */
+    fun refreshDeliverables(force: Boolean = false) {
+        val sessionId = openSessionId ?: return
+        if (api == null) return
+        val elapsed = System.currentTimeMillis() - lastDeliverableFetch
+        if (force || elapsed >= DELIVERABLE_REFRESH_MS) {
+            deliverableRefreshJob?.cancel()
+            deliverableRefreshJob = null
+            loadDeliverables(sessionId)
+            return
+        }
+        if (deliverableRefreshJob?.isActive == true) return
+        val wait = (DELIVERABLE_REFRESH_MS - elapsed).coerceAtLeast(1L)
+        deliverableRefreshJob = scope.launch {
+            delay(wait)
+            deliverableRefreshJob = null
+            val id = openSessionId ?: return@launch
+            loadDeliverables(id)
+        }
+    }
+
+    /** 「下载」：取文件字节写入系统下载目录；完成后 Snackbar 给出位置。 */
+    fun downloadDeliverable(context: Context, file: DeliverableFile) {
+        if (file.path.isEmpty() || !file.exists) return
+        if (deliverableDownloads[file.path] == true) return
+        val client = api ?: return
+        val sessionId = openSessionId ?: return
+        val app = context.applicationContext
+        val mediaType = resolveMediaType(file)
+        deliverableDownloads[file.path] = true
+        scope.launch {
+            try {
+                val bytes = client.deliverableBytes(sessionId, file.path)
+                val saved = withContext(Dispatchers.IO) {
+                    DeliverableStore.saveToDownloads(app, file.displayName, mediaType, bytes)
+                }
+                val message = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    "已保存：" + saved.location + "/" + saved.name
+                } else {
+                    "已保存：" + saved.location
+                }
+                notifyError(message)
+            } catch (e: ApiException) {
+                notifyError("下载失败：" + e.message)
+            } catch (e: Exception) {
+                notifyError("下载失败：" + (e.message ?: e.javaClass.simpleName))
+            } finally {
+                deliverableDownloads.remove(file.path)
+            }
+        }
+    }
+
+    /**
+     * 「打开」：先确保字节已缓存到 getExternalFilesDir("deliverables")，
+     * 再用 FileProvider 授权 + ACTION_VIEW + createChooser 交给其它应用。
+     */
+    fun openDeliverable(context: Context, file: DeliverableFile) {
+        if (file.path.isEmpty() || !file.exists) return
+        if (deliverableOpens[file.path] == true) return
+        val client = api ?: return
+        val sessionId = openSessionId ?: return
+        val app = context.applicationContext
+        val mediaType = resolveMediaType(file)
+        deliverableOpens[file.path] = true
+        scope.launch {
+            try {
+                val target = withContext(Dispatchers.IO) {
+                    DeliverableStore.cacheTarget(app, file.displayName, file.size)
+                } ?: throw IOException("无法创建交付文件缓存目录")
+                val cached = if (target.hit) {
+                    target.file
+                } else {
+                    val bytes = client.deliverableBytes(sessionId, file.path)
+                    withContext(Dispatchers.IO) {
+                        val dir = target.file.parentFile
+                        if (dir != null && !dir.isDirectory) dir.mkdirs()
+                        target.file.writeBytes(bytes)
+                        target.file
+                    }
+                }
+                launchViewer(context, cached, mediaType)
+            } catch (e: ApiException) {
+                notifyError("打开失败：" + e.message)
+            } catch (e: Exception) {
+                notifyError("打开失败：" + (e.message ?: e.javaClass.simpleName))
+            } finally {
+                deliverableOpens.remove(file.path)
+            }
+        }
+    }
+
+    /** FileProvider 授权 + 系统选择器打开；没有可用应用时给中文提示。 */
+    private fun launchViewer(context: Context, file: File, mediaType: String) {
+        try {
+            val uri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
+            val intent = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, mediaType)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            val chooser = Intent.createChooser(intent, "打开 " + file.name)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(chooser)
+        } catch (e: ActivityNotFoundException) {
+            notifyError("没有可以打开该文件的应用")
+        } catch (e: IllegalArgumentException) {
+            notifyError("打开失败：文件不在可共享的目录内")
+        } catch (e: Exception) {
+            notifyError("打开失败：" + (e.message ?: e.javaClass.simpleName))
+        }
+    }
+
+    /**
+     * 服务端 mediaType 缺失或只给 octet-stream 时按扩展名兜底，仍然猜不到就用通配类型。
+     * 去掉 "text/plain; charset=utf-8" 这类参数：带参数的 type 会让部分应用匹配不到。
+     */
+    private fun resolveMediaType(file: DeliverableFile): String {
+        val given = file.mediaType.trim().lowercase(Locale.US).substringBefore(';').trim()
+        if (given.contains("/") && given != "application/octet-stream") return given
+        return guessMediaType(file.displayName) ?: "*/*"
+    }
+
+    /** 拉取交付文件；token 保证迟到的旧会话响应不会覆盖新会话。 */
+    private fun loadDeliverables(sessionId: String) {
+        val client = api ?: return
+        deliverableLoadToken += 1
+        val token = deliverableLoadToken
+        lastDeliverableFetch = System.currentTimeMillis()
+        deliverablesLoading = true
+        scope.launch {
+            try {
+                val files = client.deliverables(sessionId)
+                if (token == deliverableLoadToken && openSessionId == sessionId) {
+                    deliverables = files
+                }
+            } catch (e: ApiException) {
+                if (token == deliverableLoadToken) notifyError("加载交付文件失败：" + e.message)
+            } finally {
+                if (token == deliverableLoadToken) deliverablesLoading = false
+            }
+        }
+    }
+
+    /**
+     * 回合结束后 5.5 秒补刷一次：服务端 deliverables 有 5 秒缓存，
+     * 回合刚结束就刷可能拿到的还是 present 之前的列表。
+     */
+    private fun scheduleDeliverableSettleRefresh() {
+        val sessionId = openSessionId ?: return
+        if (api == null) return
+        deliverableSettleJob?.cancel()
+        deliverableSettleJob = scope.launch {
+            delay(DELIVERABLE_SETTLE_MS)
+            deliverableSettleJob = null
+            if (openSessionId == sessionId) loadDeliverables(sessionId)
+        }
+    }
+
+    private fun clearDeliverables() {
+        deliverableLoadToken += 1
+        deliverableRefreshJob?.cancel()
+        deliverableRefreshJob = null
+        deliverableSettleJob?.cancel()
+        deliverableSettleJob = null
+        lastDeliverableFetch = 0L
+        deliverables = emptyList()
+        deliverablesLoading = false
+        deliverableDownloads.clear()
+        deliverableOpens.clear()
+    }
+
+    /** 设置页「发送方式」：立即写 Prefs，下一条消息生效。 */
+    fun updateSendMode(mode: String) {
+        val normalized = if (mode == Prefs.SEND_MODE_STEER) Prefs.SEND_MODE_STEER else Prefs.SEND_MODE_QUEUE
+        sendMode = normalized
+        appContext?.let { Prefs.get(it).setSendMode(normalized) }
+    }
+
     // ---------- SSE ----------
 
     private fun startEvents(info: ConnectionInfo) {
@@ -702,7 +972,10 @@ object RemoteApp {
                     refreshSessions()
                     refreshWorkspaces()
                     val sessionId = openSessionId
-                    if (sessionId != null) loadMessages(sessionId)
+                    if (sessionId != null) {
+                        loadMessages(sessionId)
+                        loadDeliverables(sessionId)
+                    }
                     if (showArchived) loadArchived()
                 }
             }
@@ -749,7 +1022,10 @@ object RemoteApp {
                 if (id.isEmpty()) return
                 val running = json.optBoolean("running", false)
                 updateSession(id) { it.copy(running = running) }
-                if (!running && openSessionId == id) clearStreaming()
+                if (!running && openSessionId == id) {
+                    clearStreaming()
+                    scheduleDeliverableSettleRefresh()
+                }
             }
             "title" -> {
                 val id = json.optString("sessionId")
@@ -763,6 +1039,7 @@ object RemoteApp {
                 if (item != null) {
                     val message = Message.fromJson(item)
                     if (openSessionId == id) appendMessage(message)
+                    if (openSessionId == id) refreshDeliverables()
                     touchSession(id, message)
                 }
             }
@@ -1009,6 +1286,8 @@ object RemoteApp {
         messageLoadToken += 1
         val token = messageLoadToken
         messagesLoading = true
+        historyComplete = false
+        historyLoading = false
         scope.launch {
             try {
                 val page = client.messages(sessionId, 60)
@@ -1017,8 +1296,10 @@ object RemoteApp {
                     val known = page.messages.map { it.key }.toSet()
                     val pending = messages.filter { it.local && !known.contains(it.key) }
                     messages = if (pending.isEmpty()) page.messages else page.messages + pending
+                    historyComplete = !page.hasMore
                     streamingText = null
                     streamingAttempt = null
+                    preloadTranslations()
                 }
             } catch (e: ApiException) {
                 notifyError("加载消息失败：" + e.message)
@@ -1048,6 +1329,149 @@ object RemoteApp {
             ?: archivedSessions.firstOrNull { it.id == id }
             ?: return
         currentSession = fresh
+    }
+
+    // ---------- 更早历史（首轮跳转按需加载） ----------
+
+    /**
+     * 拉取当前会话更早的全部历史并前插到 messages。
+     * 聊天页只预加载最近 60 条，点「1 首轮」或更早的 -N 时需要先把旧轮次补回来。
+     */
+    fun loadAllHistory() {
+        val client = api ?: return
+        val sessionId = openSessionId ?: return
+        if (historyLoading || historyComplete) return
+        historyLoading = true
+        scope.launch {
+            try {
+                var before = messages.firstOrNull { it.seq > 0L }?.seq
+                val collected = ArrayList<Message>()
+                var rounds = 0
+                while (before != null && before > 0L && rounds < 30) {
+                    rounds += 1
+                    val page = client.messages(sessionId, 200, before)
+                    if (page.messages.isEmpty()) {
+                        historyComplete = true
+                        break
+                    }
+                    val oldest = page.messages.firstOrNull { it.seq > 0L }?.seq
+                    collected.addAll(0, page.messages)
+                    if (!page.hasMore || oldest == null || oldest >= before) {
+                        historyComplete = true
+                        break
+                    }
+                    before = oldest
+                }
+                if (openSessionId == sessionId && collected.isNotEmpty()) {
+                    val known = messages.map { it.key }.toSet()
+                    messages = collected.filter { !known.contains(it.key) } + messages
+                    preloadTranslations()
+                }
+            } catch (e: ApiException) {
+                notifyError("加载更早历史失败：" + e.message)
+            } finally {
+                historyLoading = false
+            }
+        }
+    }
+
+    // ---------- 翻译（runcode 标题 / 思考内容） ----------
+
+    /** 已缓存的译文；null 表示未翻译、正在翻译或翻译失败。 */
+    fun translationFor(text: String): String? = translations[text]
+
+    /** 请求翻译一段文本：同一文本只请求一次，失败静默保留原文。 */
+    fun requestTranslation(text: String) {
+        val provider = translateProvider
+        if (provider == Prefs.TRANSLATE_OFF) return
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || !Translator.needsTranslation(trimmed)) return
+        if (translations.containsKey(trimmed) || translationInFlight.contains(trimmed)) return
+        // 优先复用磁盘缓存（filesDir/tmp/translate），命中就不发网络请求。
+        val app = appContext
+        if (app != null) {
+            val cached = TranslationStore.read(app, provider, trimmed)
+            if (cached != null) {
+                translations = translations + (trimmed to cached)
+                return
+            }
+        }
+        if (!translationInFlight.add(trimmed)) return
+        scope.launch {
+            try {
+                val result = Translator.translate(provider, trimmed)
+                if (result != null && provider == translateProvider) {
+                    translations = translations + (trimmed to result)
+                    app?.let { TranslationStore.write(it, provider, trimmed, result) }
+                }
+            } finally {
+                translationInFlight.remove(trimmed)
+            }
+        }
+    }
+
+    /** 把当前会话消息里「思考」与 run_code 标题的磁盘译文读回内存（不访问网络）。 */
+    private fun preloadTranslations() {
+        val app = appContext ?: return
+        val provider = translateProvider
+        if (provider == Prefs.TRANSLATE_OFF) return
+        val snapshot = messages
+        if (snapshot.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            val loaded = HashMap<String, String>()
+            for (message in snapshot) {
+                val reasoning = message.reasoning.trim()
+                if (reasoning.isNotEmpty() && Translator.needsTranslation(reasoning)) {
+                    TranslationStore.read(app, provider, reasoning)?.let { loaded[reasoning] = it }
+                }
+                for (call in message.toolCalls) {
+                    if (call.name == "run_code" && call.displaySubtitle.isNotBlank()) {
+                        val text = call.displaySubtitle.trim()
+                        if (Translator.needsTranslation(text)) {
+                            TranslationStore.read(app, provider, text)?.let { loaded[text] = it }
+                        }
+                    }
+                }
+            }
+            if (loaded.isEmpty()) return@launch
+            withContext(Dispatchers.Main) {
+                if (provider != translateProvider) return@withContext
+                val merged = LinkedHashMap(translations)
+                for ((key, value) in loaded) {
+                    if (!merged.containsKey(key)) merged[key] = value
+                }
+                translations = merged
+            }
+        }
+    }
+
+    fun refreshTranslationCacheStats() {
+        val app = appContext ?: return
+        val (count, bytes) = TranslationStore.stats(app)
+        translationCacheCount = count
+        translationCacheBytes = bytes
+    }
+
+    /** 清空 filesDir/tmp/translate 下的译文文件，并清掉内存里的译文。 */
+    fun clearTranslationCache() {
+        val app = appContext ?: return
+        TranslationStore.clear(app)
+        translations = emptyMap()
+        refreshTranslationCacheStats()
+        notifyError("翻译缓存已清空")
+    }
+
+    /** 设置页「翻译引擎」：立即写 Prefs 并清空旧译文缓存。 */
+    fun updateTranslateProvider(provider: String) {
+        val normalized = when (provider) {
+            Prefs.TRANSLATE_BING, Prefs.TRANSLATE_GOOGLE -> provider
+            else -> Prefs.TRANSLATE_OFF
+        }
+        if (normalized == translateProvider) return
+        translateProvider = normalized
+        translations = emptyMap()
+        translationInFlight.clear()
+        appContext?.let { Prefs.get(it).setTranslateProvider(normalized) }
     }
 
     fun notifyError(message: String) {

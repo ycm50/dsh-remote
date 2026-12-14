@@ -49,13 +49,17 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -71,10 +75,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.dsh.remote.data.AttachmentKind
+import com.dsh.remote.data.DeliverableFile
 import com.dsh.remote.data.Message
 import com.dsh.remote.data.MessageImage
 import com.dsh.remote.data.PendingAttachment
 import com.dsh.remote.data.RemoteApp
+import kotlinx.coroutines.launch
+
+/** 把最后一项滚到视口顶部后再多滚这么多像素，确保长消息也停在真正的内容底部。 */
+private const val BOTTOM_SCROLL_OFFSET = 1_000_000
 
 /**
  * 聊天页：历史 + SSE 增量 + 流式气泡 + 发送 / 停止。
@@ -95,6 +104,7 @@ fun ChatScreen(app: RemoteApp) {
 
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     var draft by rememberSaveable(session.id) { mutableStateOf("") }
     var lastCount by remember { mutableStateOf(0) }
 
@@ -121,16 +131,76 @@ fun ChatScreen(app: RemoteApp) {
     }
     val streamingText = app.streamingText
     val itemCount = chatItems.size + (if (streamingText != null) 1 else 0)
+    // 交付文件区块固定排在消息流末尾；没有文件时不占位。
+    val hasDeliverables = app.deliverables.isNotEmpty()
+    val totalCount = itemCount + (if (hasDeliverables) 1 else 0)
     val streamTick = (streamingText?.length ?: 0) / 120
-    LaunchedEffect(itemCount, streamTick) {
-        if (itemCount > 0) {
-            val target = itemCount - 1
-            if (itemCount - lastCount > 2) {
-                listState.scrollToItem(target)
-            } else {
-                listState.animateScrollToItem(target)
+    var pendingJumpTurn by remember(session.id) { mutableStateOf<Int?>(null) }
+    // 「钉在底部」：在底部时一直跟随新内容；用户上翻或跳到旧轮次后解除，滚回/跳回底部后重新钉住。
+    var pinnedToBottom by remember(session.id) { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            // 滚动停止后按真实位置更新是否钉底（跳轮次后落在旧位置就会解除）。
+            if (!scrolling) pinnedToBottom = !listState.canScrollForward
+        }
+    }
+    LaunchedEffect(totalCount, streamTick, pinnedToBottom) {
+        if (pendingJumpTurn != null) return@LaunchedEffect
+        if (totalCount > 0) {
+            // 当前就在最底部（!canScrollForward）或之前一直钉在底部时，继续跟随；
+            // 一旦用户上翻 / 跳到旧轮次，新消息不再把视野拉回底部。
+            val atBottomNow = !listState.canScrollForward
+            if (lastCount == 0 || pinnedToBottom || atBottomNow) {
+                // 用超大 scrollOffset 滚过「最后一项的顶部」直到内容真正底部：
+                // 最后一条消息比屏幕高时，scrollToItem(last) 只会把它的开头顶到顶部，
+                // 看起来像没在底部（流式输出时尤其明显）。
+                listState.scrollToItem(totalCount - 1, BOTTOM_SCROLL_OFFSET)
             }
-            lastCount = itemCount
+            lastCount = totalCount
+        }
+    }
+
+    // 右侧轮数滚轮：第几轮分隔 + 当前阅读轮次（随滚动更新）。
+    val turns = remember(chatItems) {
+        chatItems.mapNotNull { (it as? ChatItem.TurnHeader)?.turn }.distinct()
+    }
+    val firstVisibleIndex = listState.firstVisibleItemIndex
+    val currentTurn = remember(firstVisibleIndex, chatItems) {
+        currentTurnAt(firstVisibleIndex, chatItems)
+    }
+    // 跳转到某一轮：目标轮不在已加载的最近 60 条里时，先补拉更早历史，等它出现后再跳。
+    LaunchedEffect(chatItems, pendingJumpTurn, app.historyComplete, app.historyLoading) {
+        val want = pendingJumpTurn ?: return@LaunchedEffect
+        val exact = exactTurnIndex(chatItems, want)
+        if (exact != null) {
+            pendingJumpTurn = null
+            listState.scrollToItem(exact)
+        } else if (app.historyComplete && !app.historyLoading) {
+            pendingJumpTurn = null
+            nearestTurnIndex(chatItems, want)?.let { listState.scrollToItem(it) }
+        } else if (!app.historyLoading) {
+            // 初始 60 条刚加载完 / 之前那次调用太早：继续补拉更早历史
+            app.loadAllHistory()
+        }
+    }
+    val jumpToTurn: (Int) -> Unit = { turn ->
+        // 跳走就解除钉底，避免新消息把视野拉回来
+        pinnedToBottom = false
+        val exact = exactTurnIndex(chatItems, turn)
+        if (exact != null) {
+            // 轮次跳转用瞬移而不是长距离动画：跨几十轮时动画会拖很久且途中状态混乱。
+            scope.launch { listState.scrollToItem(exact) }
+        } else {
+            pendingJumpTurn = turn
+            app.loadAllHistory()
+        }
+    }
+
+    // 是否已经在最底部（用于「回到底部」按钮的显隐）；用 canScrollForward 判断，
+    // 最后一条比屏幕还高时也能正确识别「已到底」。
+    val atBottom by remember {
+        derivedStateOf {
+            listState.layoutInfo.totalItemsCount == 0 || !listState.canScrollForward
         }
     }
 
@@ -166,6 +236,9 @@ fun ChatScreen(app: RemoteApp) {
                     }
                 },
                 actions = {
+                    TextButton(onClick = { app.refreshDeliverables(force = true) }) {
+                        Text("刷新")
+                    }
                     if (session.running) {
                         TextButton(onClick = { app.stop() }) {
                             Text("停止", color = MaterialTheme.colorScheme.error)
@@ -206,7 +279,7 @@ fun ChatScreen(app: RemoteApp) {
                         CircularProgressIndicator(Modifier.align(Alignment.Center))
                     }
 
-                    chatItems.isEmpty() && streamingText == null -> {
+                    chatItems.isEmpty() && streamingText == null && !hasDeliverables -> {
                         Text(
                             text = "还没有消息，发一条试试。",
                             modifier = Modifier.align(Alignment.Center),
@@ -219,7 +292,7 @@ fun ChatScreen(app: RemoteApp) {
                         LazyColumn(
                             state = listState,
                             modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(start = 14.dp, end = 68.dp, top = 8.dp, bottom = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             items(chatItems, key = { it.key }) { entry ->
@@ -230,7 +303,43 @@ fun ChatScreen(app: RemoteApp) {
                                     StreamingView(streamingText ?: "")
                                 }
                             }
+                            if (hasDeliverables) {
+                                item(key = "deliverables") {
+                                    DeliverablesSection(app)
+                                }
+                            }
                         }
+                    }
+                }
+
+                if (turns.isNotEmpty()) {
+                    TurnJumpRail(
+                        turns = turns,
+                        currentTurn = currentTurn,
+                        onJump = jumpToTurn,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 4.dp),
+                    )
+                }
+
+                if (!atBottom && totalCount > 0) {
+                    Surface(
+                        onClick = { scope.launch { listState.scrollToItem(totalCount - 1, BOTTOM_SCROLL_OFFSET) } },
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        tonalElevation = 2.dp,
+                        shadowElevation = 2.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 68.dp, bottom = 12.dp),
+                    ) {
+                        Text(
+                            text = "↓ 回到底部",
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
                     }
                 }
             }
@@ -261,7 +370,7 @@ private fun ChatItemView(item: ChatItem, app: RemoteApp, sessionId: String) {
     when (item) {
         is ChatItem.TurnHeader -> TurnHeaderView(item)
         is ChatItem.UserMessageItem -> UserMessageView(item.message, app, sessionId)
-        is ChatItem.AssistantMessageItem -> AssistantMessageView(item.message)
+        is ChatItem.AssistantMessageItem -> AssistantMessageView(item.message, app)
         is ChatItem.ToolGroupItem -> ToolGroupView(item, app, sessionId)
         is ChatItem.NoticeItem -> NoticeView(item.message)
         is ChatItem.ToolOutputItem -> ToolOutputItemView(item.message, app, sessionId)
@@ -508,13 +617,13 @@ private fun imageCellSize(image: MessageImage, maxCell: Dp): Pair<Dp, Dp> {
 }
 
 @Composable
-private fun AssistantMessageView(message: Message) {
+private fun AssistantMessageView(message: Message, app: RemoteApp) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.Start,
     ) {
         if (message.reasoning.isNotBlank()) {
-            ReasoningSection(message.reasoning)
+            ReasoningSection(message.reasoning, app)
             Spacer(Modifier.height(6.dp))
         }
         if (message.text.isNotBlank()) {
@@ -534,25 +643,92 @@ private fun AssistantMessageView(message: Message) {
     }
 }
 
+/**
+ * 思考折叠区：
+ * - 标题行与「运行命令」标签同宽同起点（fillMaxWidth），整行可点击展开 / 收起；
+ * - 开启翻译引擎后，展开时先显示译文（「原文」分隔线下再显示原文）；
+ * - 展开后的正文区域整块点击也能收起。
+ */
 @Composable
-private fun ReasoningSection(reasoning: String) {
+private fun ReasoningSection(reasoning: String, app: RemoteApp) {
     var expanded by remember { mutableStateOf(false) }
+    val provider = app.translateProvider
+    val translatingOn = provider != "off"
+    val translated = app.translationFor(reasoning.trim())
+    LaunchedEffect(reasoning, provider, expanded) {
+        if (expanded && translatingOn) app.requestTranslation(reasoning)
+    }
     Column(Modifier.fillMaxWidth()) {
-        Text(
-            text = if (expanded) "▾ 思考" else "▸ 思考",
-            modifier = Modifier.clickable { expanded = !expanded },
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (expanded) "▾ 思考" else "▸ 思考",
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (expanded && translatingOn && translated == null) {
+                Text(
+                    text = "翻译中…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         if (expanded) {
             Spacer(Modifier.height(4.dp))
-            Text(
-                text = reasoning,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 60,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = false },
+            ) {
+                if (translatingOn && translated != null) {
+                    Text(
+                        text = translated,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 60,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "原文",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        HorizontalDivider(
+                            modifier = Modifier.weight(1f),
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = reasoning,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 60,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Text(
+                        text = reasoning,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 60,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
 }
@@ -591,7 +767,15 @@ private fun ToolCallBlock(run: ToolRun, app: RemoteApp, sessionId: String) {
     var argumentsExpanded by remember(run.call.id) { mutableStateOf(false) }
     var outputExpanded by remember(run.call.id) { mutableStateOf(false) }
     val arguments = run.call.arguments.trim()
-    val subtitle = run.call.displaySubtitle.ifEmpty { previewArguments(arguments, 70) }
+    val rawSubtitle = run.call.displaySubtitle.ifEmpty { previewArguments(arguments, 70) }
+    // 只翻译 run_code 的标题（description）；开启翻译后显示译文，原文仍可在展开的参数里查看。
+    val provider = app.translateProvider
+    val translateSubtitle = provider != "off" && run.call.name == "run_code" && run.call.displaySubtitle.isNotBlank()
+    val translatedSubtitle = if (translateSubtitle) app.translationFor(rawSubtitle.trim()) else null
+    LaunchedEffect(rawSubtitle, provider, translateSubtitle) {
+        if (translateSubtitle) app.requestTranslation(rawSubtitle)
+    }
+    val subtitle = translatedSubtitle ?: rawSubtitle
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -937,4 +1121,131 @@ private fun AttachmentChip(attachment: PendingAttachment, onRemove: () -> Unit) 
             )
         }
     }
+}
+
+/** 消息流末尾的「交付文件」区块：标题 + 卡片列表。 */
+@Composable
+private fun DeliverablesSection(app: RemoteApp) {
+    val context = LocalContext.current
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "交付文件",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = app.deliverables.size.toString() + " 个",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (app.deliverablesLoading) {
+                Spacer(Modifier.width(8.dp))
+                CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp)
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        for (file in app.deliverables) {
+            DeliverableCard(
+                file = file,
+                downloading = app.isDeliverableDownloading(file.path),
+                opening = app.isDeliverableOpening(file.path),
+                onDownload = { app.downloadDeliverable(context, file) },
+                onOpen = { app.openDeliverable(context, file) },
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+/** 单张交付文件卡片：类型徽标 + 两行文字 + 下载 / 打开；exists=false 时置灰并禁用按钮。 */
+@Composable
+private fun DeliverableCard(
+    file: DeliverableFile,
+    downloading: Boolean,
+    opening: Boolean,
+    onDownload: () -> Unit,
+    onOpen: () -> Unit,
+) {
+    val enabled = file.exists
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)
+                .alpha(if (enabled) 1f else 0.45f),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FileTypeBadge(label = file.badge)
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = file.displayName,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = file.subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            TextButton(onClick = onDownload, enabled = enabled && !downloading) {
+                if (downloading) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                } else {
+                    Text("下载", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            TextButton(onClick = onOpen, enabled = enabled && !opening && !downloading) {
+                if (opening) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                } else {
+                    Text("打开", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
+}
+
+/** 文件类型徽标：40dp 圆角方块 + 扩展名文字，按类型着色（PDF 红底）。 */
+@Composable
+private fun FileTypeBadge(label: String) {
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(badgeColor(label)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            color = Color.White,
+            maxLines = 1,
+        )
+    }
+}
+
+private fun badgeColor(label: String): Color = when (label) {
+    "PDF" -> Color(0xFFC62828)
+    "DOC", "DOCX", "RTF", "TXT", "MD" -> Color(0xFF1565C0)
+    "XLS", "XLSX", "CSV" -> Color(0xFF2E7D32)
+    "PPT", "PPTX" -> Color(0xFFEF6C00)
+    "PNG", "JPG", "JPEG", "WEBP", "GIF", "BMP", "HEIC", "SVG" -> Color(0xFF6A1B9A)
+    "ZIP", "RAR", "7Z", "GZ", "TAR" -> Color(0xFF5D4037)
+    else -> Color(0xFF546E7A)
 }

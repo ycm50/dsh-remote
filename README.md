@@ -50,14 +50,14 @@ DSH 里打开 **插件 → 添加插件（Add plugin）**，选择**本仓库根
 
 ### 2. 设置里开关 / 改端口 / 刷新 token
 
-DSH **设置 → 手机遥控**：启停服务、修改端口、显示或刷新 token、查看当前连接数与手机访问地址。控制通道只监听 `127.0.0.1:48766`（`controlPort` 可改），不影响手机端口。
+DSH **设置 → 手机遥控**：启停服务、修改端口、显示或刷新 token、查看当前连接数与手机访问地址，并显示**连接二维码**（自动识别局域网 IP，和 ys-sf 脚本一样按默认路由网卡 + 最小跃点挑选；「刷新 IP」可重新探测）。控制通道只监听 `127.0.0.1:48766`（`controlPort` 可改），不影响手机端口。
 
 ### 3. 手机连接
 
 两种客户端任选：
 
-- **浏览器**：手机打开 `http://<电脑局域网IP>:48765/`，填 IP / 端口 / token。
-- **安卓 App**：安装 APK 后打开，同样填 IP（或域名）、端口、token，可选 HTTPS。
+- **安卓 App**：打开后在**连接页**点「扫码填入」，对准 DSH 设置页的二维码即可自动填入 IP / 端口 / token / HTTPS；设置页里也有同样的扫码入口，扫完点「保存并重连」。也可手动填写 IP（或域名）、端口、token。
+- **浏览器**：手机扫插件网页控制台的二维码（或在电脑上打开 `http://<局域网IP>:48765/` 看二维码），扫码打开的地址自带 token 会自动连接。
 
 从 `status.json` 的 `urls` 里可以直接抄局域网地址。
 
@@ -73,6 +73,12 @@ cd android
 
 `android/local.properties` 已指向本机 SDK（`A:\AndroidSDK`），换机器时改这一行即可。版本固定为 AGP 8.13.2 / Gradle 8.14.4 / Kotlin 2.2.10 / Compose BOM 2026.02.01 / compileSdk 36 / minSdk 26。
 
+Release 构建开启 **R8**（`isMinifyEnabled = true` + `isShrinkResources = true`），产物从 debug 的 ~12.5MB 压到 ~1.7MB；ZXing 的 keep 规则在 `android/app/proguard-rules.pro`。本地构建命令：`gradlew assembleRelease`。
+
+发布：在 GitHub Actions 手动运行 **DSH Remote release**（`workflow_dispatch`）。它会读取最新 `vX.Y.Z` tag，按「每位 0-9」自增进位得到下一个版本（`1.0.9 → 1.1.0`、`1.9.9 → 2.0.0`），同步更新 `package.json`、`lib/config.js`（`PLUGIN_VERSION`）、Android 的 `versionName` / `versionCode`（`major*10000+minor*100+patch`），构建 R8 APK 与插件 zip，然后提交版本号、打新 tag 并创建 GitHub Release。Release 资产为 `app-release.apk` 和 `dsh-remote-plugin-<version>.zip`；插件包只包含 `index.js`、`client.js`、`lib/`、`cordis.patch.yml`、`locale/`、`docs/`、`icon.svg`、`package.json`、`README.md`，**不包含 `android/`** 和任何开发脚本，workflow 会校验 zip 里没有 `android/`、`tmpscripts/`、`.github/`、`.git/` 目录。Gradle 依赖与 wrapper 缓存由 `actions/setup-java@v4` 的 `cache: gradle` 恢复/保存。
+
+签名：`assembleRelease` 优先使用环境变量 `DSH_RELEASE_*` 指定的正式 keystore；没有配置时改用仓库里的 `android/dsh-remote.jks`（sideload 用，密码与别名均为 `dshremote`）。debug 与 release 都使用同一把 key，保证 CI / 本地构建、debug / release 包之间可以互相覆盖安装，发送方式/翻译引擎等设置不会因更新丢失。只有这个文件缺失时才回退到本机 debug key。旧的 1.0.1 CI 包用的是每次构建随机 debug key，第一次换到这套签名需要卸载重装一次。
+
 ## 能做什么
 
 - 会话列表按**工作区**分组（与桌面侧栏一致）：文件夹标题、状态点、相对时间、工作区内新建会话
@@ -81,6 +87,13 @@ cd android
 - 聊天：历史消息、思考摘要、工具调用与工具结果、错误提示
 - 流式输出：模型生成中的增量文本实时推到手机
 - 控制：发消息（排队 / 插话）、停止当前 turn、改名、新建会话
+- 聊天页右侧轮数滚轮：`1` 第一轮、`-1` 上一轮、`-2` 上上轮；可拖动滚轮连续回到更早轮次（更早的轮次不在最近 60 条里时自动补拉历史），另有「↓ 回到底部」按钮
+- 停留最底部时持续跟随新消息（按真实内容底部判断，长消息也不会停在半截）；上翻或跳轮后停止跟随，滚回/点「回到底部」恢复
+- 连接页与设置页内置二维码扫码器（zxing-android-embedded）：竖屏居中取景小框，扫 DSH 设置页/控制台二维码自动填入 host/port/token/HTTPS
+- 设置页可切换翻译引擎（Bing / Google，默认关闭）：自动翻译 run_code 的标题（description）和「思考」内容；「思考」标题整行可点击展开/收起；译文按引擎缓存到内部存储 `tmp/translate`（与图片缓存 `tmp/graphs` 同级），之后优先复用，设置页可查看占用并清空
+- App 图标使用 DSH 的鲸鱼图标（`android/app/src/main/res/drawable-nodpi/ic_launcher.png`）
+- 发送方式（队列 / 插入式）与翻译引擎保存在 SharedPreferences，重启、更新、换连接后都保留
+- DSH 设置页与控制台显示连接二维码（局域网 IP 按默认路由网卡自动识别，和 ys-sf 脚本同算法）
 - 附件：手机相册选图或 SAF 选任意文件，随消息一起发送（单文件默认 25MB）
 - 断线自动重连（1s/2s/5s/10s 退避），重连后自动补齐列表与当前会话
 

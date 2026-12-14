@@ -40,6 +40,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // 回到前台时重新读取偏好（发送方式 / 仅 Wi-Fi 图片），确保不会因进程重启被重置。
+        RemoteApp.bind(applicationContext)
+    }
+
     override fun onDestroy() {
         if (isFinishing) RemoteApp.disconnect()
         super.onDestroy()

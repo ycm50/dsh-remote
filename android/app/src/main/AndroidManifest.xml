@@ -4,6 +4,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 「仅在 Wi-Fi 下加载图片」需要判断当前网络类型，普通权限，安装即授予。 -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 二维码扫码：首次扫码时系统会弹权限请求。 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
     <application
         android:allowBackup="true"
@@ -12,6 +16,18 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.DshRemote"
         android:usesCleartextTraffic="true">
+
+        <!-- 交付文件「打开」：把 getExternalFilesDir("deliverables") 里的缓存文件
+             用 content:// 授权给外部应用（只读、按 URI 临时授权）。 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <activity
             android:name=".MainActivity"
@@ -25,6 +41,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 竖屏小框扫码界面；不使用库自带的横屏全屏 CaptureActivity。 -->
+        <activity
+            android:name=".ui.PortraitCaptureActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/zxing_CaptureTheme" />
 
     </application>
 

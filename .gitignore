@@ -20,3 +20,7 @@ Thumbs.db
 # Gradle wrapper caches
 .gradle/
 
+
+# Kotlin build session cache
+android/.kotlin/
+

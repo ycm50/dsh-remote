@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FileProvider 的共享范围：交付文件缓存目录（external-files-path），
+     外部存储不可用时回退到内部 files-path，另含 cache-path。 -->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-files-path name="deliverables" path="deliverables/" />
+    <files-path name="deliverables_internal" path="deliverables/" />
+    <cache-path name="cache" path="." />
+</paths>

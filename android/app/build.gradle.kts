@@ -14,13 +14,18 @@ android {
         applicationId = "com.dsh.remote"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.0.1"
     }
 
-    // Release signing is supplied by CI (or a local keystore) through environment variables:
-    // DSH_RELEASE_KEYSTORE, DSH_RELEASE_STORE_PASSWORD, DSH_RELEASE_KEY_ALIAS, DSH_RELEASE_KEY_PASSWORD.
+    // Release signing:
+    // 1) CI/local env DSH_RELEASE_KEYSTORE + passwords/alias override everything.
+    // 2) Otherwise the bundled dsh-remote.jks keeps every release build signed with the same
+    //    key, so updating the APK preserves app data (SharedPreferences / cached images).
+    // 3) Only when the bundled keystore is missing the debug key is used as a last resort.
     val releaseKeystore = System.getenv("DSH_RELEASE_KEYSTORE")
+    val bundledKeystore = rootProject.file("dsh-remote.jks")
+    val useBundledKeystore = releaseKeystore.isNullOrBlank() && bundledKeystore.exists()
     signingConfigs {
         if (!releaseKeystore.isNullOrBlank()) {
             create("release") {
@@ -30,18 +35,30 @@ android {
                 keyPassword = System.getenv("DSH_RELEASE_KEY_PASSWORD")
             }
         }
+        if (useBundledKeystore) {
+            create("bundled") {
+                storeFile = bundledKeystore
+                storePassword = "dshremote"
+                keyAlias = "dshremote"
+                keyPassword = "dshremote"
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            // 本地 debug 构建也用同一把 bundled key，这样 debug 与 release 包可以互相覆盖安装、保留设置。
+            if (useBundledKeystore) signingConfig = signingConfigs.getByName("bundled")
+        }
         release {
-            // CI without a release keystore still has to produce an installable APK:
-            // fall back to the debug key (plain sideload build, never for the Play Store).
-            signingConfig = if (releaseKeystore != null && releaseKeystore.isNotBlank()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            signingConfig = when {
+                !releaseKeystore.isNullOrBlank() -> signingConfigs.getByName("release")
+                useBundledKeystore -> signingConfigs.getByName("bundled")
+                else -> signingConfigs.getByName("debug")
             }
-            isMinifyEnabled = false
+            // Release 开启 R8 压缩/混淆 + 资源压缩（debug 保持不压缩，方便调试）。
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -82,6 +99,9 @@ dependencies {
     implementation("androidx.compose.material3:material3")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+
+    // 二维码扫描（CaptureActivity + zxing core），用于连接页/设置页扫码。
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

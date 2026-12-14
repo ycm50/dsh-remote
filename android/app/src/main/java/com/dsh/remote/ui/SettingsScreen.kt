@@ -2,6 +2,7 @@ package com.dsh.remote.ui
 
 import android.content.Context
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,6 +25,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -48,6 +50,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.dsh.remote.data.Prefs
+import com.dsh.remote.data.QrConnect
 import com.dsh.remote.data.RemoteApp
 import com.dsh.remote.net.ConnectionInfo
 import java.util.Locale
@@ -71,6 +74,22 @@ fun SettingsScreen(app: RemoteApp, onClose: () -> Unit) {
     var useHttps by rememberSaveable { mutableStateOf(saved.https) }
     var tokenVisible by rememberSaveable { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
+    var scanNotice by remember { mutableStateOf<String?>(null) }
+
+    val scanQr = rememberQrScanner { raw ->
+        val scanned = QrConnect.parse(raw)
+        if (scanned == null) {
+            scanNotice = null
+            localError = "二维码无效：不是 DSH 遥控连接码"
+        } else {
+            host = scanned.host
+            portText = scanned.port.toString()
+            token = scanned.token
+            useHttps = scanned.https
+            localError = null
+            scanNotice = "已识别二维码：" + scanned.host + ":" + scanned.port.toString() + "，点「保存并重连」生效"
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val notice = app.notice
@@ -78,7 +97,10 @@ fun SettingsScreen(app: RemoteApp, onClose: () -> Unit) {
         val message = app.takeNotice() ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(message)
     }
-    LaunchedEffect(Unit) { app.refreshImageCacheStats() }
+    LaunchedEffect(Unit) {
+        app.refreshImageCacheStats()
+        app.refreshTranslationCacheStats()
+    }
 
     Scaffold(
         topBar = {
@@ -102,7 +124,22 @@ fun SettingsScreen(app: RemoteApp, onClose: () -> Unit) {
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 10.dp),
         ) {
-            SectionTitle("连接")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SectionTitle("连接")
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { scanQr("扫描二维码") }) {
+                    Text("扫码填入")
+                }
+            }
+            val scannedText = scanNotice
+            if (scannedText != null) {
+                Text(
+                    text = scannedText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+            }
             OutlinedTextField(
                 value = host,
                 onValueChange = {
@@ -236,6 +273,67 @@ fun SettingsScreen(app: RemoteApp, onClose: () -> Unit) {
 
             HorizontalDivider(Modifier.padding(vertical = 14.dp))
 
+            SectionTitle("发送方式")
+            SendModeOption(
+                title = "队列等待（queue）",
+                selected = app.sendMode == Prefs.SEND_MODE_QUEUE,
+                onSelect = { app.updateSendMode(Prefs.SEND_MODE_QUEUE) },
+            )
+            SendModeOption(
+                title = "插入式（steer）",
+                selected = app.sendMode == Prefs.SEND_MODE_STEER,
+                onSelect = { app.updateSendMode(Prefs.SEND_MODE_STEER) },
+            )
+            Text(
+                text = "排队：等当前回合结束后再处理；插入：立即插入当前回合",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp, top = 2.dp),
+            )
+
+            HorizontalDivider(Modifier.padding(vertical = 14.dp))
+
+            SectionTitle("翻译")
+            SendModeOption(
+                title = "关闭",
+                selected = app.translateProvider == Prefs.TRANSLATE_OFF,
+                onSelect = { app.updateTranslateProvider(Prefs.TRANSLATE_OFF) },
+            )
+            SendModeOption(
+                title = "Bing 翻译",
+                selected = app.translateProvider == Prefs.TRANSLATE_BING,
+                onSelect = { app.updateTranslateProvider(Prefs.TRANSLATE_BING) },
+            )
+            SendModeOption(
+                title = "Google 翻译",
+                selected = app.translateProvider == Prefs.TRANSLATE_GOOGLE,
+                onSelect = { app.updateTranslateProvider(Prefs.TRANSLATE_GOOGLE) },
+            )
+            Text(
+                text = "开启后自动把 run_code 的标题（description）和「思考」内容翻译成中文；需要手机能访问所选翻译服务，按引擎分别缓存，切换引擎会重新翻译。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp, top = 2.dp),
+            )
+            Spacer(Modifier.height(4.dp))
+            InfoRow(
+                label = "翻译缓存",
+                value = formatCacheSize(app.translationCacheBytes) + " · " + app.translationCacheCount.toString() + " 条",
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { app.clearTranslationCache() }) {
+                    Text("清空翻译缓存")
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "内部存储 tmp/translate，已有译文优先复用",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            HorizontalDivider(Modifier.padding(vertical = 14.dp))
+
             SectionTitle("图片")
             InfoRow(
                 label = "缓存占用",
@@ -290,6 +388,22 @@ private fun SectionTitle(text: String) {
         color = MaterialTheme.colorScheme.primary,
         modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
     )
+}
+
+/** 「发送方式」单选行：点整行即切换，切换后立刻写 Prefs。 */
+@Composable
+private fun SendModeOption(title: String, selected: Boolean, onSelect: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onSelect)
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = null)
+        Spacer(Modifier.width(4.dp))
+        Text(text = title, style = MaterialTheme.typography.bodyMedium)
+    }
 }
 
 @Composable

@@ -18,6 +18,7 @@ export function apply(ctx, config) {
   const backend = createBackend(ctx, resolved, ctx.logger)
   const manager = createBridgeManager(ctx, resolved, backend)
   const control = createControlServer(manager, { port: resolved.controlPort, logger: ctx.logger })
+  let lanTimer = null
 
   const starting = (async () => {
     await manager.start()
@@ -27,11 +28,17 @@ export function apply(ctx, config) {
     } catch (error) {
       ctx.logger?.error?.('[dsh-remote] control listener failed: ' + String(error?.message ?? error))
     }
+    // Detect the LAN address (default-route adapter) and keep it fresh for QR codes.
+    void manager.refreshLan(true)
+    lanTimer = setInterval(() => { void manager.refreshLan(true) }, 60000)
+    if (typeof lanTimer.unref === 'function') lanTimer.unref()
   })().catch((error) => {
     ctx.logger?.error?.('[dsh-remote] startup failed: ' + String(error?.message ?? error))
   })
 
   ctx.effect(() => async () => {
+    if (lanTimer) clearInterval(lanTimer)
+    lanTimer = null
     await starting.catch(() => null)
     await control.close()
     await manager.close()

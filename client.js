@@ -20,6 +20,9 @@ window.__ModuleLoader__.load({
       ok: { color: 'var(--dsw-alias-success, #2a2)', fontSize: '13px' },
       dotOn: { display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', background: '#2ecc71', marginRight: '8px' },
       dotOff: { display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', background: '#9aa0aa', marginRight: '8px' },
+      qrWrap: { display: 'flex', gap: '16px', alignItems: 'center', flexWrap: 'wrap' },
+      qrBox: { display: 'inline-block', background: '#ffffff', padding: '8px', borderRadius: '12px', lineHeight: 0, flexShrink: 0 },
+      qrInfo: { flex: 1, minWidth: '200px', display: 'flex', flexDirection: 'column', gap: '8px' },
     }
 
     function controlBase() {
@@ -70,13 +73,20 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false)
       const [showToken, setShowToken] = React.useState(false)
       const [controlUrl, setControlUrl] = React.useState(controlBase())
+      const [connect, setConnect] = React.useState(null)
+
+      const loadConnect = React.useCallback((refresh) => {
+        request('/dsh-remote/connect' + (refresh ? '?refresh=1' : ''))
+          .then((value) => setConnect(value))
+          .catch(() => { /* keep the previous QR */ })
+      }, [])
 
       const load = React.useCallback(() => {
         setError('')
         request('/dsh-remote/state')
-          .then((value) => { setState(value); setPortText(String(value.port || value.configuredPort || '')) })
+          .then((value) => { setState(value); setPortText(String(value.port || value.configuredPort || '')); loadConnect(false) })
           .catch((e) => setError('无法连接本地控制端口：' + e.message + '（确认插件已启用，或在上方填写控制地址）'))
-      }, [])
+      }, [loadConnect])
 
       React.useEffect(() => { load() }, [load])
 
@@ -84,7 +94,7 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setNotice('')
         request(path, { method: 'POST', body: JSON.stringify(body || {}) })
-          .then((value) => { setState(value); setPortText(String(value.port || value.configuredPort || '')); setNotice('已保存') })
+          .then((value) => { setState(value); setPortText(String(value.port || value.configuredPort || '')); setNotice('已保存'); loadConnect(false) })
           .catch((e) => setError(e.message))
           .finally(() => setBusy(false))
       }
@@ -111,6 +121,36 @@ window.__ModuleLoader__.load({
           ),
           urls.length > 0 ? h('div', { style: styles.hint }, '手机访问：' + urls.join('　')) : null,
           state && state.clients !== undefined ? h('div', { style: styles.hint }, '当前连接数：' + state.clients) : null
+        ),
+
+        h('div', { style: styles.card },
+          h('div', { style: styles.row },
+            h('div', { style: styles.label }, '扫码连接（自动识别局域网 IP）'),
+            h('button', { style: styles.button, disabled: busy, onClick: () => loadConnect(true) }, '刷新 IP')
+          ),
+          connect
+            ? h('div', { style: styles.qrWrap },
+                h('div', { style: styles.qrBox, dangerouslySetInnerHTML: { __html: connect.qrSvg || '' } }),
+                h('div', { style: styles.qrInfo },
+                  h('div', { style: styles.hint }, '手机打开「DSH 遥控」：连接页或设置页 →「扫码」，自动填入地址与 Token。'),
+                  h('div', { style: styles.token }, connect.webUrl || ''),
+                  h('div', { style: styles.row },
+                    h('button', {
+                      style: styles.button,
+                      onClick: () => {
+                        copyText(connect.webUrl || '')
+                          .then(() => { setNotice('连接地址已复制'); setError('') })
+                          .catch(() => setError('复制失败，请手动选择文本复制'))
+                      },
+                    }, '复制地址')
+                  ),
+                  h('div', { style: styles.hint },
+                    (connect.lanIp ? '局域网 IP：' + connect.lanIp : '未检测到局域网地址')
+                    + (connect.lanIps && connect.lanIps.length > 1 ? '（候选：' + connect.lanIps.join(' / ') + '）' : '')
+                  )
+                )
+              )
+            : h('div', { style: styles.hint }, '正在检测局域网地址…')
         ),
 
         h('div', { style: styles.card },
