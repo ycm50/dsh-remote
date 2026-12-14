@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Remote access (phone)",
+    "description": "Serves every DSH session over a LAN HTTP + SSE port so the Android app or a phone browser can list sessions, read history, send messages, and stop runs.",
+    "detail": "docs/DETAIL.md"
+  }
+}

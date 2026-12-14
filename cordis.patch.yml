@@ -1,0 +1,9 @@
+# dsh-remote: LAN bridge for phone control of DSH sessions.
+# Enable/disable the row here; config fields are documented in docs/DETAIL.md.
+- insert:
+    - id: dsh-remote
+      name: '@local/dsh-remote'
+      config:
+        port: 48765
+        host: 0.0.0.0
+        token: ''

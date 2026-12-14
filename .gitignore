@@ -1,0 +1,22 @@
+# 临时脚本（永不入库）
+tmpscripts/
+
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+*.apk
+*.keystore
+
+# 其它
+node_modules/
+.DS_Store
+Thumbs.db
+# PTC scratch
+.ptc-repl-*.js
+# Gradle wrapper caches
+.gradle/
+

@@ -1,0 +1,239 @@
+package com.dsh.remote.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 会话，对应协议文档中的 Session。
+ * 所有字段都带默认值，服务端缺字段时按默认值兜底，不抛异常。
+ */
+data class Session(
+    val id: String = "",
+    val title: String = "",
+    val cwd: String = "",
+    val updatedAt: Long = 0L,
+    val running: Boolean = false,
+    val blank: Boolean = false,
+    val available: Boolean = true,
+    val origin: String = "",
+    val parentId: String? = null,
+    val preset: String = "",
+    val workspaceId: String? = null,
+    val archived: Boolean = false,
+) {
+    val displayTitle: String
+        get() = title.trim().ifBlank { "未命名会话" }
+
+    val displayCwd: String
+        get() = cwd.trim().ifBlank { "（未知目录）" }
+
+    companion object {
+        fun fromJson(json: JSONObject): Session = Session(
+            id = json.optString("id"),
+            title = json.optString("title"),
+            cwd = json.optString("cwd"),
+            updatedAt = json.optLong("updatedAt", 0L),
+            running = json.optBoolean("running", false),
+            blank = json.optBoolean("blank", false),
+            available = json.optBoolean("available", true),
+            origin = json.optString("origin"),
+            parentId = json.optStringOrNull("parentId"),
+            preset = json.optString("preset"),
+            workspaceId = json.optStringOrNull("workspaceId"),
+            archived = json.optBoolean("archived", false),
+        )
+
+        fun fromRoot(root: JSONObject?): List<Session> = fromArray(root?.optJSONArray("sessions"))
+
+        fun fromArray(array: JSONArray?): List<Session> {
+            if (array == null) return emptyList()
+            val result = ArrayList<Session>(array.length())
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                result.add(fromJson(item))
+            }
+            return result
+        }
+    }
+}
+
+/**
+ * 工作区，对应 GET /api/workspaces 返回的一项。
+ * sessionIds 是服务端给的归属顺序，仅用于兜底展示，分组以 Session.workspaceId 为准。
+ */
+data class Workspace(
+    val id: String = "",
+    val title: String = "",
+    val path: String = "",
+    val sessionIds: List<String> = emptyList(),
+) {
+    val displayTitle: String
+        get() {
+            val name = title.trim()
+            if (name.isNotEmpty()) return name
+            val dir = path.trim()
+            if (dir.isNotEmpty()) return dir
+            return "工作区"
+        }
+
+    companion object {
+        fun fromJson(json: JSONObject): Workspace = Workspace(
+            id = json.optString("id"),
+            title = json.optString("title"),
+            path = json.optString("path"),
+            sessionIds = stringList(json.optJSONArray("sessionIds")),
+        )
+
+        fun fromRoot(root: JSONObject?): List<Workspace> = fromArray(root?.optJSONArray("workspaces"))
+
+        fun fromArray(array: JSONArray?): List<Workspace> {
+            if (array == null) return emptyList()
+            val result = ArrayList<Workspace>(array.length())
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                result.add(fromJson(item))
+            }
+            return result
+        }
+
+        private fun stringList(array: JSONArray?): List<String> {
+            if (array == null) return emptyList()
+            val result = ArrayList<String>(array.length())
+            for (index in 0 until array.length()) {
+                val value = array.optString(index, "")
+                if (value.isNotEmpty()) result.add(value)
+            }
+            return result
+        }
+    }
+}
+
+/** 会话列表的分组：一个工作区（workspaceId 非空）或「未分组」（workspaceId 为 null）。 */
+data class SessionGroup(
+    val key: String,
+    val title: String,
+    val subtitle: String = "",
+    val workspaceId: String? = null,
+    val sessions: List<Session> = emptyList(),
+)
+
+/** Message.toolCalls 里的一项。 */
+data class ToolCall(
+    val id: String = "",
+    val name: String = "",
+    val arguments: String = "",
+) {
+    companion object {
+        fun fromArray(array: JSONArray?): List<ToolCall> {
+            if (array == null) return emptyList()
+            val result = ArrayList<ToolCall>(array.length())
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                result.add(
+                    ToolCall(
+                        id = item.optString("id"),
+                        name = item.optString("name"),
+                        arguments = item.optString("arguments"),
+                    )
+                )
+            }
+            return result
+        }
+    }
+}
+
+/**
+ * 一条会话消息，对应协议文档中的 Message。
+ * local=true 表示尚未被服务端确认的本地乐观回显；turn=0 表示未知轮次。
+ */
+data class Message(
+    val id: String = "",
+    val seq: Long = 0L,
+    val role: String = "assistant",
+    val text: String = "",
+    val reasoning: String = "",
+    val time: Long = 0L,
+    val synthetic: Boolean = false,
+    val toolCalls: List<ToolCall> = emptyList(),
+    val toolCallId: String? = null,
+    val toolName: String? = null,
+    val isError: Boolean = false,
+    val interrupted: Boolean = false,
+    val turn: Int = 0,
+    val local: Boolean = false,
+) {
+    /** 列表唯一键：优先用服务端 id，缺失时退化为 seq。 */
+    val key: String
+        get() = if (id.isNotEmpty()) id else "seq-" + seq.toString()
+
+    val isAssistant: Boolean
+        get() = role == "assistant"
+
+    companion object {
+        fun fromJson(json: JSONObject): Message = Message(
+            id = json.optString("id"),
+            seq = json.optLong("seq", 0L),
+            role = json.optString("role").ifBlank { "assistant" },
+            text = json.optString("text"),
+            reasoning = json.optString("reasoning"),
+            time = json.optLong("time", 0L),
+            synthetic = json.optBoolean("synthetic", false),
+            toolCalls = ToolCall.fromArray(json.optJSONArray("toolCalls")),
+            toolCallId = json.optStringOrNull("toolCallId"),
+            toolName = json.optStringOrNull("toolName"),
+            isError = json.optBoolean("isError", false),
+            interrupted = json.optBoolean("interrupted", false),
+            turn = json.optInt("turn", 0),
+        )
+
+        /** 本地乐观回显，收到服务端持久消息后按文本匹配移除。 */
+        fun localEcho(text: String): Message = Message(
+            id = "local-" + System.nanoTime().toString(),
+            seq = 0L,
+            role = "user",
+            text = text,
+            time = System.currentTimeMillis(),
+            local = true,
+        )
+    }
+}
+
+/** GET /api/sessions/{id}/messages 的返回。 */
+data class MessagesPage(
+    val messages: List<Message> = emptyList(),
+    val hasMore: Boolean = false,
+    val cursor: Long = 0L,
+)
+
+/** 待发送附件的种类：图片走 prompt 的 image part，其余按文件落盘。 */
+enum class AttachmentKind { IMAGE, FILE }
+
+/**
+ * 已读入内存、尚未发送的附件。
+ * base64 为不带换行的标准 base64，序列化时直接作为 JSON 字符串字段，无需二次转义。
+ */
+data class PendingAttachment(
+    val name: String,
+    val mediaType: String,
+    val base64: String,
+    val kind: AttachmentKind,
+    val sizeBytes: Long,
+    val id: String = "att-" + System.nanoTime().toString(),
+) {
+    val displayName: String
+        get() = (if (kind == AttachmentKind.IMAGE) "图片 · " else "文件 · ") + name
+
+    val displaySize: String
+        get() = when {
+            sizeBytes < 1024L -> sizeBytes.toString() + " B"
+            sizeBytes < 1024L * 1024L -> (sizeBytes / 1024L).toString() + " KB"
+            else -> String.format(java.util.Locale.US, "%.1f MB", sizeBytes / (1024.0 * 1024.0))
+        }
+}
+
+/** 读可空字符串字段：缺失或 JSON null 都返回 null。 */
+internal fun JSONObject.optStringOrNull(name: String): String? {
+    if (!has(name) || isNull(name)) return null
+    val value = optString(name, "")
+    return value.ifEmpty { null }
+}

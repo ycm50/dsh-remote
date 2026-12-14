@@ -1,0 +1,325 @@
+package com.dsh.remote.net
+
+import com.dsh.remote.data.Message
+import com.dsh.remote.data.MessagesPage
+import com.dsh.remote.data.PendingAttachment
+import com.dsh.remote.data.Session
+import com.dsh.remote.data.Workspace
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.IOException
+import java.net.ConnectException
+import java.net.HttpURLConnection
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.URL
+import java.net.URLEncoder
+import java.net.UnknownHostException
+
+/** 连接参数，baseUrl 由 host / port / https 拼出。 */
+data class ConnectionInfo(
+    val host: String = "",
+    val port: Int = 48765,
+    val token: String = "",
+    val https: Boolean = false,
+) {
+    val baseUrl: String
+        get() {
+            val raw = host.trim()
+            if (raw.isEmpty() || port !in 1..65535) return ""
+            val hostPart = if (raw.contains(":") && !raw.startsWith("[")) "[" + raw + "]" else raw
+            val scheme = if (https) "https://" else "http://"
+            return scheme + hostPart + ":" + port.toString()
+        }
+}
+
+/**
+ * 统一的接口异常。
+ * code 为 HTTP 状态码，0 表示网络层失败（没拿到响应）。
+ */
+class ApiException(
+    val code: Int,
+    override val message: String,
+    val kind: Kind = Kind.OTHER,
+) : Exception(message) {
+
+    enum class Kind {
+        /** DNS / 连接被拒 / 超时等，属于网络不通。 */
+        NETWORK,
+        /** 401 / 403，token 无效。 */
+        UNAUTHORIZED,
+        /** 404，资源不存在。 */
+        NOT_FOUND,
+        /** 其它错误。 */
+        OTHER,
+    }
+}
+
+/** GET /api/ping 的返回（无需鉴权）。 */
+data class PingInfo(
+    val name: String = "",
+    val protocol: Int = 1,
+    val version: String = "",
+    val authRequired: Boolean = true,
+    val time: Long = 0L,
+)
+
+/** GET /api/info 的返回（需要鉴权）。 */
+data class ServerInfo(
+    val name: String = "",
+    val protocol: Int = 1,
+    val version: String = "",
+    val host: String = "",
+    val port: Int = 0,
+)
+
+/**
+ * DSH 远程控制 REST 客户端。
+ * 所有请求都在 Dispatchers.IO 上执行，统一带 Authorization: Bearer <token>。
+ */
+class Api(val info: ConnectionInfo) {
+
+    suspend fun ping(): PingInfo {
+        val json = request(method = "GET", path = "/api/ping", auth = false)
+        return PingInfo(
+            name = json.optString("name"),
+            protocol = json.optInt("protocol", 1),
+            version = json.optString("version"),
+            authRequired = json.optBoolean("authRequired", true),
+            time = json.optLong("time", 0L),
+        )
+    }
+
+    suspend fun info(): ServerInfo {
+        val json = request(method = "GET", path = "/api/info")
+        return ServerInfo(
+            name = json.optString("name"),
+            protocol = json.optInt("protocol", 1),
+            version = json.optString("version"),
+            host = json.optString("host"),
+            port = json.optInt("port", 0),
+        )
+    }
+
+    /** archived=false 时服务端默认只返回未归档会话；archived=true 返回全部（含 archived 标记）。 */
+    suspend fun sessions(archived: Boolean = false): List<Session> {
+        val path = if (archived) "/api/sessions?archived=1" else "/api/sessions"
+        return Session.fromRoot(request(method = "GET", path = path))
+    }
+
+    /** GET /api/workspaces，服务端按 registry 顺序返回。 */
+    suspend fun workspaces(): List<Workspace> =
+        Workspace.fromRoot(request(method = "GET", path = "/api/workspaces"))
+
+    suspend fun session(id: String): Session {
+        val json = request(method = "GET", path = "/api/sessions/" + segment(id))
+        return Session.fromJson(json.optJSONObject("session") ?: JSONObject())
+    }
+
+    suspend fun messages(id: String, limit: Int = 60, before: Long? = null): MessagesPage {
+        val path = StringBuilder()
+            .append("/api/sessions/")
+            .append(segment(id))
+            .append("/messages?limit=")
+            .append(limit.toString())
+        if (before != null && before > 0L) {
+            path.append("&before=").append(before.toString())
+        }
+        val json = request(method = "GET", path = path.toString())
+        val array = json.optJSONArray("messages")
+        val list = ArrayList<Message>()
+        if (array != null) {
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                list.add(Message.fromJson(item))
+            }
+        }
+        list.sortBy { it.seq }
+        return MessagesPage(
+            messages = list,
+            hasMore = json.optBoolean("hasMore", false),
+            cursor = json.optLong("cursor", 0L),
+        )
+    }
+
+    /**
+     * 发送消息。text 可为空，只要 images / files 之一非空即可。
+     * base64 字符串直接放进 JSONObject，由 org.json 负责转义（base64 本身只含 A-Za-z0-9+/=）。
+     */
+    suspend fun sendMessage(
+        id: String,
+        text: String,
+        mode: String = "queue",
+        images: List<PendingAttachment> = emptyList(),
+        files: List<PendingAttachment> = emptyList(),
+    ) {
+        val body = JSONObject().put("text", text)
+        if (mode.isNotEmpty()) body.put("mode", mode)
+        if (images.isNotEmpty()) {
+            val array = JSONArray()
+            for (item in images) {
+                array.put(
+                    JSONObject()
+                        .put("name", item.name)
+                        .put("mediaType", item.mediaType)
+                        .put("data", item.base64)
+                )
+            }
+            body.put("images", array)
+        }
+        if (files.isNotEmpty()) {
+            val array = JSONArray()
+            for (item in files) {
+                array.put(
+                    JSONObject()
+                        .put("name", item.name)
+                        .put("data", item.base64)
+                )
+            }
+            body.put("files", array)
+        }
+        request(method = "POST", path = "/api/sessions/" + segment(id) + "/messages", body = body)
+    }
+
+    suspend fun cancel(id: String) {
+        request(method = "POST", path = "/api/sessions/" + segment(id) + "/cancel")
+    }
+
+    suspend fun rename(id: String, title: String) {
+        val body = JSONObject().put("title", title)
+        request(method = "POST", path = "/api/sessions/" + segment(id) + "/rename", body = body)
+    }
+
+    suspend fun createSession(
+        workspaceId: String? = null,
+        cwd: String? = null,
+        agentPreset: String? = null,
+    ): Session {
+        val body = JSONObject()
+        if (!workspaceId.isNullOrBlank()) body.put("workspaceId", workspaceId)
+        if (!cwd.isNullOrBlank()) body.put("cwd", cwd)
+        if (!agentPreset.isNullOrBlank()) body.put("agentPreset", agentPreset)
+        val json = request(method = "POST", path = "/api/sessions", body = body)
+        return Session.fromJson(json.optJSONObject("session") ?: JSONObject())
+    }
+
+    suspend fun archiveSession(id: String, stopActivity: Boolean = true) {
+        val body = JSONObject().put("stopActivity", stopActivity)
+        request(method = "POST", path = "/api/sessions/" + segment(id) + "/archive", body = body)
+    }
+
+    suspend fun unarchiveSession(id: String) {
+        request(method = "POST", path = "/api/sessions/" + segment(id) + "/unarchive")
+    }
+
+    /** SSE 事件流地址；鉴权用 Authorization 头，不把 token 拼进 query。 */
+    fun eventsUrl(): String = if (info.baseUrl.isEmpty()) "" else info.baseUrl + "/api/events"
+
+    private suspend fun request(
+        method: String,
+        path: String,
+        body: JSONObject? = null,
+        auth: Boolean = true,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val payload = body?.toString()?.toByteArray(Charsets.UTF_8)
+        val url = try {
+            URL(info.baseUrl + path)
+        } catch (e: IOException) {
+            throw ApiException(0, "地址不合法：" + info.baseUrl, ApiException.Kind.NETWORK)
+        }
+        val conn = try {
+            url.openConnection() as HttpURLConnection
+        } catch (e: IOException) {
+            throw networkFailure(e)
+        }
+        try {
+            conn.requestMethod = method
+            conn.connectTimeout = CONNECT_TIMEOUT_MS
+            conn.readTimeout = READ_TIMEOUT_MS
+            conn.instanceFollowRedirects = true
+            conn.useCaches = false
+            conn.setRequestProperty("Accept", "application/json")
+            conn.setRequestProperty("User-Agent", USER_AGENT)
+            if (auth) conn.setRequestProperty("Authorization", "Bearer " + info.token)
+            if (payload != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.setFixedLengthStreamingMode(payload.size)
+                conn.outputStream.use { it.write(payload) }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            if (code !in 200..299) throw errorFor(code, text)
+            parseObject(text)
+        } catch (e: IOException) {
+            throw networkFailure(e)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun errorFor(code: Int, text: String): ApiException {
+        val parsed = try {
+            if (text.isBlank()) null else JSONObject(text)
+        } catch (e: JSONException) {
+            null
+        }
+        val errorObject = parsed?.optJSONObject("error")
+        val serverMessage = errorObject?.optString("message", "")
+            ?.takeIf { it.isNotBlank() }
+            ?: parsed?.optString("message", "")?.takeIf { it.isNotBlank() }
+        val message = serverMessage ?: defaultMessage(code)
+        val kind = when (code) {
+            401, 403 -> ApiException.Kind.UNAUTHORIZED
+            404 -> ApiException.Kind.NOT_FOUND
+            else -> ApiException.Kind.OTHER
+        }
+        return ApiException(code, message, kind)
+    }
+
+    private fun defaultMessage(code: Int): String = when (code) {
+        401 -> "未授权：token 无效或已失效"
+        403 -> "没有访问权限"
+        404 -> "接口不存在"
+        413 -> "附件太大，服务端拒绝接收（HTTP 413）"
+        500 -> "服务器内部错误"
+        else -> "请求失败（HTTP " + code.toString() + "）"
+    }
+
+    private fun parseObject(text: String): JSONObject {
+        if (text.isBlank()) return JSONObject()
+        return try {
+            JSONObject(text)
+        } catch (e: JSONException) {
+            throw ApiException(-1, "服务器返回了无法解析的数据", ApiException.Kind.OTHER)
+        }
+    }
+
+    private fun networkFailure(error: IOException): ApiException {
+        val detail = when (error) {
+            is UnknownHostException -> "无法解析主机地址"
+            is ConnectException -> "连接被拒绝，请确认服务已启动且端口正确"
+            is SocketTimeoutException -> "连接超时，请检查网络或服务状态"
+            is NoRouteToHostException -> "网络不可达"
+            else -> error.message ?: error.javaClass.simpleName
+        }
+        return ApiException(
+            code = 0,
+            message = detail + "（" + info.host + ":" + info.port.toString() + "）",
+            kind = ApiException.Kind.NETWORK,
+        )
+    }
+
+    private fun segment(value: String): String =
+        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+    companion object {
+        private const val CONNECT_TIMEOUT_MS = 8000
+        private const val READ_TIMEOUT_MS = 20000
+        private const val USER_AGENT = "DshRemote/1.0 (Android); API 1"
+    }
+}

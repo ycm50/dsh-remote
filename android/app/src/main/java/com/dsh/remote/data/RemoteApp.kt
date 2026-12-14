@@ -1,0 +1,846 @@
+package com.dsh.remote.data
+
+import android.content.ContentResolver
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Base64
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.dsh.remote.net.Api
+import com.dsh.remote.net.ApiException
+import com.dsh.remote.net.ConnectionInfo
+import com.dsh.remote.net.SseClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.util.Locale
+
+private const val UNGROUPED_KEY = "__ungrouped__"
+
+/** 单个附件上限：超过直接拒绝，避免 base64 把内存打爆。 */
+private const val MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+
+/** 一次最多附带的文件数。 */
+private const val MAX_ATTACHMENTS = 8
+
+/** 一次性提示（Snackbar 用），id 保证同文本重复出现也能再次弹出。 */
+data class UiNotice(
+    val id: Long,
+    val message: String,
+)
+
+/**
+ * 全局单例状态持有者：连接信息、工作区、会话列表（含归档）、当前会话与消息、流式文本。
+ * 页面只读这里的状态并调用这里的方法，不做任何网络细节。
+ */
+object RemoteApp {
+
+    /** 所有协程都跑在主线程；网络请求内部各自切到 Dispatchers.IO。 */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private var api: Api? = null
+    private var sse: SseClient? = null
+    private var openSessionId: String? = null
+    private var streamingAttempt: String? = null
+    private var noticeSeq = 0L
+    private var shownNoticeId = 0L
+    private var messageLoadToken = 0
+
+    // ---------- 连接 ----------
+
+    var connection by mutableStateOf<ConnectionInfo?>(null)
+        private set
+    var connected by mutableStateOf(false)
+        private set
+    var connecting by mutableStateOf(false)
+        private set
+    var connectError by mutableStateOf<String?>(null)
+        private set
+    var serverName by mutableStateOf("")
+        private set
+    var serverVersion by mutableStateOf("")
+        private set
+
+    // ---------- 工作区 ----------
+
+    var workspaces by mutableStateOf<List<Workspace>>(emptyList())
+        private set
+    var workspacesLoading by mutableStateOf(false)
+        private set
+
+    // ---------- 会话列表 ----------
+
+    /** 未归档会话，SSE 的 sessions / session 帧维护。 */
+    var sessions by mutableStateOf<List<Session>>(emptyList())
+        private set
+    var sessionsLoading by mutableStateOf(false)
+        private set
+    var creatingSession by mutableStateOf(false)
+        private set
+
+    /** 是否处于「已归档」视图。 */
+    var showArchived by mutableStateOf(false)
+        private set
+    /** 已归档会话，进入已归档视图时拉取，归档 / 取消归档后就地维护。 */
+    var archivedSessions by mutableStateOf<List<Session>>(emptyList())
+        private set
+    var archivedLoading by mutableStateOf(false)
+        private set
+
+    // ---------- 当前会话 ----------
+
+    var currentSession by mutableStateOf<Session?>(null)
+        private set
+    var messages by mutableStateOf<List<Message>>(emptyList())
+        private set
+    var messagesLoading by mutableStateOf(false)
+        private set
+    var streamingText by mutableStateOf<String?>(null)
+        private set
+    var eventsOnline by mutableStateOf(false)
+        private set
+    var notice by mutableStateOf<UiNotice?>(null)
+        private set
+
+    // ---------- 待发送附件 ----------
+
+    /** 已读入内存、等待随下一条消息发送的附件。 */
+    var pendingAttachments by mutableStateOf<List<PendingAttachment>>(emptyList())
+        private set
+    /** 正在读取所选文件（读盘在 IO 线程，期间禁用再次添加）。 */
+    var attachmentBusy by mutableStateOf(false)
+        private set
+
+    // ---------- 分组 ----------
+
+    /**
+     * 按 workspaces 顺序分组：每个工作区一个分组（无会话也保留，便于在其中新建），
+     * 不属于任何已知工作区的会话归入最后一个「未分组」。
+     */
+    fun sessionGroups(): List<SessionGroup> {
+        val known = HashSet<String>(workspaces.size)
+        for (workspace in workspaces) known.add(workspace.id)
+        val buckets = HashMap<String, MutableList<Session>>()
+        val ungrouped = ArrayList<Session>()
+        for (session in sessions) {
+            val workspaceId = session.workspaceId
+            if (!session.archived && workspaceId != null && known.contains(workspaceId)) {
+                val bucket = buckets.getOrPut(workspaceId) { ArrayList() }
+                bucket.add(session)
+            } else if (!session.archived) {
+                ungrouped.add(session)
+            }
+        }
+        val result = ArrayList<SessionGroup>(workspaces.size + 1)
+        for (workspace in workspaces) {
+            result.add(
+                SessionGroup(
+                    key = workspace.id,
+                    title = workspace.displayTitle,
+                    subtitle = workspace.path.trim(),
+                    workspaceId = workspace.id,
+                    sessions = buckets[workspace.id] ?: emptyList(),
+                )
+            )
+        }
+        if (ungrouped.isNotEmpty()) {
+            result.add(
+                SessionGroup(
+                    key = UNGROUPED_KEY,
+                    title = "未分组",
+                    subtitle = "",
+                    workspaceId = null,
+                    sessions = ungrouped,
+                )
+            )
+        }
+        return result
+    }
+
+    // ---------- 连接动作 ----------
+
+    /** 先 /api/ping 探活，再 /api/info 验证 token，成功后建立 SSE 并拉列表。 */
+    fun connect(info: ConnectionInfo) {
+        if (connecting) return
+        connecting = true
+        connectError = null
+        scope.launch {
+            val candidate = Api(info)
+            try {
+                candidate.ping()
+                val server = candidate.info()
+                api = candidate
+                connection = info
+                serverName = server.name.ifBlank { "DSH" }
+                serverVersion = server.version
+                connected = true
+                connecting = false
+                connectError = null
+                startEvents(info)
+                refreshSessions()
+                refreshWorkspaces()
+            } catch (e: ApiException) {
+                connecting = false
+                connectError = when (e.kind) {
+                    ApiException.Kind.NETWORK -> "网络不通：" + e.message
+                    ApiException.Kind.UNAUTHORIZED -> "Token 无效或已失效，请检查后重试"
+                    else -> "连接失败：" + e.message
+                }
+            } catch (e: Exception) {
+                connecting = false
+                connectError = "连接失败：" + (e.message ?: e.javaClass.simpleName)
+            }
+        }
+    }
+
+    fun clearConnectError() {
+        connectError = null
+    }
+
+    fun disconnect() {
+        sse?.close()
+        sse = null
+        eventsOnline = false
+        api = null
+        connection = null
+        connected = false
+        connecting = false
+        connectError = null
+        serverName = ""
+        serverVersion = ""
+        workspaces = emptyList()
+        workspacesLoading = false
+        sessions = emptyList()
+        sessionsLoading = false
+        creatingSession = false
+        showArchived = false
+        archivedSessions = emptyList()
+        archivedLoading = false
+        currentSession = null
+        openSessionId = null
+        messages = emptyList()
+        messagesLoading = false
+        streamingText = null
+        streamingAttempt = null
+        pendingAttachments = emptyList()
+        attachmentBusy = false
+        clearNotice()
+        shownNoticeId = noticeSeq
+        messageLoadToken += 1
+    }
+
+    // ---------- 列表动作 ----------
+
+    fun refreshSessions() {
+        val client = api ?: return
+        if (sessionsLoading) return
+        sessionsLoading = true
+        scope.launch {
+            try {
+                applySessionsSnapshot(client.sessions())
+            } catch (e: ApiException) {
+                notifyError("刷新会话失败：" + e.message)
+            } finally {
+                sessionsLoading = false
+            }
+        }
+    }
+
+    fun refreshWorkspaces() {
+        val client = api ?: return
+        if (workspacesLoading) return
+        workspacesLoading = true
+        scope.launch {
+            try {
+                workspaces = client.workspaces()
+            } catch (e: ApiException) {
+                notifyError("加载工作区失败：" + e.message)
+            } finally {
+                workspacesLoading = false
+            }
+        }
+    }
+
+    /** 刷新当前列表：普通视图刷新会话与工作区，归档视图刷新归档列表。 */
+    fun refreshList() {
+        if (showArchived) {
+            loadArchived()
+        } else {
+            refreshSessions()
+            refreshWorkspaces()
+        }
+    }
+
+    /** 切换「已归档」视图；进入时拉取归档列表。 */
+    fun switchArchived(enabled: Boolean) {
+        if (showArchived == enabled) return
+        showArchived = enabled
+        if (enabled) {
+            loadArchived()
+        } else {
+            archivedSessions = emptyList()
+            archivedLoading = false
+        }
+    }
+
+    fun archiveSession(id: String) {
+        val client = api ?: return
+        if (id.isEmpty()) return
+        scope.launch {
+            try {
+                client.archiveSession(id)
+                val removed = sessions.firstOrNull { it.id == id }
+                sessions = sessions.filterNot { it.id == id }
+                if (removed != null) {
+                    val marked = removed.copy(archived = true)
+                    archivedSessions = (archivedSessions.filterNot { it.id == id } + marked)
+                        .sortedByDescending { it.updatedAt }
+                }
+                if (openSessionId == id) closeSession()
+            } catch (e: ApiException) {
+                notifyError("归档失败：" + e.message)
+            }
+        }
+    }
+
+    fun unarchiveSession(id: String) {
+        val client = api ?: return
+        if (id.isEmpty()) return
+        scope.launch {
+            try {
+                client.unarchiveSession(id)
+                val restored = archivedSessions.firstOrNull { it.id == id }
+                archivedSessions = archivedSessions.filterNot { it.id == id }
+                if (restored != null) upsertSession(restored.copy(archived = false))
+                refreshSessions()
+            } catch (e: ApiException) {
+                notifyError("取消归档失败：" + e.message)
+            }
+        }
+    }
+
+    fun createSession(workspaceId: String? = null) {
+        val client = api ?: return
+        if (creatingSession) return
+        creatingSession = true
+        scope.launch {
+            try {
+                val session = client.createSession(workspaceId = workspaceId)
+                upsertSession(session)
+                openSession(session)
+                if (!workspaceId.isNullOrBlank()) refreshWorkspaces()
+            } catch (e: ApiException) {
+                notifyError("新建会话失败：" + e.message)
+            } finally {
+                creatingSession = false
+            }
+        }
+    }
+
+    // ---------- 当前会话动作 ----------
+
+    fun openSession(session: Session) {
+        openSessionId = session.id
+        currentSession = session
+        messages = emptyList()
+        streamingText = null
+        streamingAttempt = null
+        clearAttachments()
+        loadMessages(session.id)
+    }
+
+    fun closeSession() {
+        openSessionId = null
+        currentSession = null
+        messages = emptyList()
+        messagesLoading = false
+        streamingText = null
+        streamingAttempt = null
+        clearAttachments()
+        messageLoadToken += 1
+        refreshSessions()
+    }
+
+    /**
+     * 发送文本 + 待发送附件。text 可为空，只要附件非空即可发送；
+     * 成功后清空本次带上的附件，失败则保留附件以便重试。
+     */
+    fun send(text: String) {
+        val client = api ?: return
+        val sessionId = openSessionId ?: return
+        val body = text.trim()
+        val attachments = pendingAttachments
+        if (body.isEmpty() && attachments.isEmpty()) return
+        val echo = Message.localEcho(buildEchoText(body, attachments))
+        messages = messages + echo
+        scope.launch {
+            try {
+                client.sendMessage(
+                    id = sessionId,
+                    text = body,
+                    images = attachments.filter { it.kind == AttachmentKind.IMAGE },
+                    files = attachments.filter { it.kind == AttachmentKind.FILE },
+                )
+                if (attachments.isNotEmpty()) {
+                    val sentIds = attachments.map { it.id }.toSet()
+                    pendingAttachments = pendingAttachments.filterNot { sentIds.contains(it.id) }
+                }
+            } catch (e: ApiException) {
+                messages = messages.filterNot { it.key == echo.key }
+                notifyError("发送失败：" + e.message)
+            }
+        }
+    }
+
+    /** 本地回显文本：与服务端占位约定一致（图片 [图片]、文件 [文件]）。 */
+    private fun buildEchoText(text: String, attachments: List<PendingAttachment>): String {
+        if (attachments.isEmpty()) return text
+        val parts = ArrayList<String>(attachments.size + 1)
+        if (text.isNotEmpty()) parts.add(text)
+        for (attachment in attachments) {
+            parts.add(if (attachment.kind == AttachmentKind.IMAGE) "[图片]" else "[文件]")
+        }
+        return parts.joinToString("\n")
+    }
+
+    fun stop() {
+        val client = api ?: return
+        val sessionId = openSessionId ?: return
+        scope.launch {
+            try {
+                client.cancel(sessionId)
+            } catch (e: ApiException) {
+                notifyError("停止失败：" + e.message)
+            }
+        }
+    }
+
+    // ---------- 附件 ----------
+
+    /**
+     * 读取并暂存一个附件。读盘在 IO 线程完成：
+     * 超过 20MB、空文件、无法打开、provider 拒绝访问都会通过 notifyError 给中文提示。
+     * hint 供图片选择器使用：provider 只返回 image/… 或没有类型时按 image/jpeg 兜底。
+     */
+    fun addAttachment(context: Context, uri: Uri, hint: AttachmentKind? = null) {
+        if (attachmentBusy) return
+        if (pendingAttachments.size >= MAX_ATTACHMENTS) {
+            notifyError("一次最多附带 " + MAX_ATTACHMENTS.toString() + " 个文件")
+            return
+        }
+        attachmentBusy = true
+        val appContext = context.applicationContext
+        scope.launch {
+            try {
+                val attachment = withContext(Dispatchers.IO) { readAttachment(appContext, uri, hint) }
+                pendingAttachments = pendingAttachments + attachment
+            } catch (e: AttachmentException) {
+                notifyError(e.message)
+            } catch (e: Exception) {
+                notifyError("读取文件失败：" + (e.message ?: e.javaClass.simpleName))
+            } finally {
+                attachmentBusy = false
+            }
+        }
+    }
+
+    fun removeAttachment(id: String) {
+        pendingAttachments = pendingAttachments.filterNot { it.id == id }
+    }
+
+    fun clearAttachments() {
+        pendingAttachments = emptyList()
+    }
+
+    // ---------- SSE ----------
+
+    private fun startEvents(info: ConnectionInfo) {
+        sse?.close()
+        val client = SseClient(info, scope)
+        client.listener = object : SseClient.Listener {
+            override fun onOpen(reconnected: Boolean) {
+                eventsOnline = true
+                if (reconnected) {
+                    refreshSessions()
+                    refreshWorkspaces()
+                    val sessionId = openSessionId
+                    if (sessionId != null) loadMessages(sessionId)
+                    if (showArchived) loadArchived()
+                }
+            }
+
+            override fun onEvent(event: String, data: String) {
+                handleEvent(event, data)
+            }
+
+            override fun onDisconnected(reason: String) {
+                eventsOnline = false
+            }
+
+            override fun onReconnecting(attempt: Int, delayMs: Long) {
+                eventsOnline = false
+            }
+        }
+        sse = client
+        client.start()
+    }
+
+    private fun handleEvent(event: String, data: String) {
+        val json = try {
+            JSONObject(data)
+        } catch (e: JSONException) {
+            return
+        }
+        when (event) {
+            "hello" -> eventsOnline = true
+            "sessions" -> applySessionsSnapshot(Session.fromRoot(json))
+            "session" -> {
+                val item = json.optJSONObject("session")
+                if (item != null) applySessionUpsert(Session.fromJson(item))
+            }
+            "removed" -> {
+                val id = json.optString("id")
+                if (id.isNotEmpty()) {
+                    sessions = sessions.filterNot { it.id == id }
+                    archivedSessions = archivedSessions.filterNot { it.id == id }
+                    if (openSessionId == id) closeSession()
+                }
+            }
+            "status" -> {
+                val id = json.optString("sessionId")
+                if (id.isEmpty()) return
+                val running = json.optBoolean("running", false)
+                updateSession(id) { it.copy(running = running) }
+                if (!running && openSessionId == id) clearStreaming()
+            }
+            "title" -> {
+                val id = json.optString("sessionId")
+                val title = json.optString("title")
+                if (id.isEmpty()) return
+                updateSession(id) { it.copy(title = title) }
+            }
+            "message" -> {
+                val id = json.optString("sessionId")
+                val item = json.optJSONObject("message")
+                if (item != null) {
+                    val message = Message.fromJson(item)
+                    if (openSessionId == id) appendMessage(message)
+                    touchSession(id, message)
+                }
+            }
+            "delta" -> handleDelta(json)
+            "delta-end" -> {
+                val id = json.optString("sessionId")
+                val attempt = json.optString("attemptId")
+                if (openSessionId == id) {
+                    if (streamingAttempt == null || streamingAttempt == attempt) clearStreaming()
+                }
+            }
+            "error" -> {
+                val text = json.optString("message")
+                if (text.isNotBlank()) notifyError(text)
+            }
+        }
+    }
+
+    /** SSE 的 sessions 全量快照：覆盖未归档列表，并同步已加载的归档列表。 */
+    private fun applySessionsSnapshot(list: List<Session>) {
+        val incoming = list.sortedByDescending { it.updatedAt }
+        sessions = incoming.filter { !it.archived }
+        if (archivedSessions.isNotEmpty()) {
+            val incomingIds = HashSet<String>(incoming.size)
+            for (session in incoming) incomingIds.add(session.id)
+            val kept = archivedSessions.filter { !incomingIds.contains(it.id) }
+            val freshened = incoming.filter { it.archived }
+            archivedSessions = (freshened + kept)
+                .distinctBy { it.id }
+                .sortedByDescending { it.updatedAt }
+        }
+        syncCurrentSession()
+    }
+
+    /** 单条 session upsert：archived 的进归档列表，其余进主列表。 */
+    private fun applySessionUpsert(session: Session) {
+        if (session.id.isEmpty()) return
+        if (session.archived) {
+            sessions = sessions.filterNot { it.id == session.id }
+            archivedSessions = (archivedSessions.filterNot { it.id == session.id } + session)
+                .sortedByDescending { it.updatedAt }
+        } else {
+            archivedSessions = archivedSessions.filterNot { it.id == session.id }
+            upsertSession(session)
+        }
+        syncCurrentSession()
+    }
+
+    private fun handleDelta(json: JSONObject) {
+        val id = json.optString("sessionId")
+        if (openSessionId == null || openSessionId != id) return
+        val attempt = json.optString("attemptId")
+        val text = json.optString("text")
+        if (streamingAttempt != attempt) {
+            streamingAttempt = attempt
+            streamingText = text
+        } else {
+            streamingText = (streamingText ?: "") + text
+        }
+        val current = currentSession
+        if (current != null && !current.running) currentSession = current.copy(running = true)
+    }
+
+    private fun appendMessage(message: Message) {
+        if (messages.any { it.key == message.key }) return
+        val list = messages.toMutableList()
+        if (message.role == "user") {
+            // 优先按文本精确匹配；带附件时本地占位文本可能与服务端不完全一致，退化为移除最早的本地回显
+            var echoIndex = list.indexOfFirst { it.local && it.text == message.text }
+            if (echoIndex < 0) echoIndex = list.indexOfFirst { it.local }
+            if (echoIndex >= 0) list.removeAt(echoIndex)
+        }
+        list.add(message)
+        messages = list
+        if (message.isAssistant) clearStreaming()
+    }
+
+    private fun touchSession(id: String, message: Message) {
+        if (id.isEmpty()) return
+        val stamp = if (message.time > 0L) message.time else System.currentTimeMillis()
+        updateSession(id) { it.copy(updatedAt = maxOf(it.updatedAt, stamp)) }
+        sessions = sessions.sortedByDescending { it.updatedAt }
+        archivedSessions = archivedSessions.sortedByDescending { it.updatedAt }
+    }
+
+    private fun clearStreaming() {
+        streamingAttempt = null
+        streamingText = null
+    }
+
+    private fun updateSession(id: String, transform: (Session) -> Session) {
+        if (id.isEmpty()) return
+        sessions = sessions.map { if (it.id == id) transform(it) else it }
+        archivedSessions = archivedSessions.map { if (it.id == id) transform(it) else it }
+        val current = currentSession
+        if (current != null && current.id == id) currentSession = transform(current)
+    }
+
+    // ---------- 附件读取 ----------
+
+    private fun readAttachment(context: Context, uri: Uri, hint: AttachmentKind?): PendingAttachment {
+        val resolver = context.contentResolver
+        val meta = queryNameAndSize(resolver, uri)
+        val rawName = meta.first?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: "附件"
+        val name = rawName.trim()
+        if (meta.second > MAX_ATTACHMENT_BYTES) {
+            throw AttachmentException("“" + name + "”超过 20MB 上限（" + formatBytes(meta.second) + "）")
+        }
+        val rawType = resolver.getType(uri)?.trim()?.lowercase(Locale.US)
+        val concreteType = if (
+            rawType != null && rawType.contains("/") && !rawType.endsWith("/*") && rawType != "application/octet-stream"
+        ) {
+            rawType
+        } else {
+            null
+        }
+        val guessed = guessMediaType(name)
+        val mediaType = when {
+            concreteType != null -> concreteType
+            guessed != null -> guessed
+            hint == AttachmentKind.IMAGE -> "image/jpeg"
+            else -> "application/octet-stream"
+        }
+        val stream = resolver.openInputStream(uri)
+            ?: throw AttachmentException("无法打开“" + name + "”")
+        val bytes = stream.use { readWithLimit(it, MAX_ATTACHMENT_BYTES, name) }
+        if (bytes.isEmpty()) throw AttachmentException("“" + name + "”是空文件")
+        val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        return PendingAttachment(
+            name = name,
+            mediaType = mediaType,
+            base64 = base64,
+            kind = if (mediaType.startsWith("image/")) AttachmentKind.IMAGE else AttachmentKind.FILE,
+            sizeBytes = bytes.size.toLong(),
+        )
+    }
+
+    /** 从 OpenableColumns 读显示名与大小；provider 不支持时安静回退。 */
+    private fun queryNameAndSize(resolver: ContentResolver, uri: Uri): Pair<String?, Long> {
+        var name: String? = null
+        var size = -1L
+        try {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIndex >= 0 && !cursor.isNull(nameIndex)) name = cursor.getString(nameIndex)
+                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) size = cursor.getLong(sizeIndex)
+                }
+            }
+        } catch (e: Exception) {
+            // 某些 provider 不支持查询，保持 null / -1，回退到 uri 推断
+        }
+        return name to size
+    }
+
+    /** 边读边计数，超过上限立刻中止，避免先吃掉几十 MB 内存。 */
+    private fun readWithLimit(stream: InputStream, limit: Int, name: String): ByteArray {
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        var total = 0
+        while (true) {
+            val read = stream.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > limit) throw AttachmentException("“" + name + "”超过 20MB 上限")
+            output.write(buffer, 0, read)
+        }
+        return output.toByteArray()
+    }
+
+    private fun formatBytes(bytes: Long): String = when {
+        bytes < 1024L -> bytes.toString() + " B"
+        bytes < 1024L * 1024L -> (bytes / 1024L).toString() + " KB"
+        else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    }
+
+    /** 按扩展名猜 mediaType；猜不到返回 null。 */
+    private fun guessMediaType(name: String): String? {
+        val extension = name.substringAfterLast('.', "").lowercase(Locale.US)
+        if (extension.isEmpty()) return null
+        return when (extension) {
+            "png" -> "image/png"
+            "jpg", "jpeg", "jpe", "jfif" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "bmp" -> "image/bmp"
+            "heic", "heif" -> "image/heic"
+            "avif" -> "image/avif"
+            "svg" -> "image/svg+xml"
+            "pdf" -> "application/pdf"
+            "txt", "md", "log", "text", "xml", "yaml", "yml", "ini", "conf" -> "text/plain"
+            "json" -> "application/json"
+            "csv" -> "text/csv"
+            "html", "htm" -> "text/html"
+            "zip" -> "application/zip"
+            "gz", "tgz" -> "application/gzip"
+            "7z" -> "application/x-7z-compressed"
+            "rar" -> "application/vnd.rar"
+            "doc" -> "application/msword"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "xls" -> "application/vnd.ms-excel"
+            "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "ppt" -> "application/vnd.ms-powerpoint"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            "mp4" -> "video/mp4"
+            "mov" -> "video/quicktime"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "kt", "kts", "java", "js", "ts", "py", "c", "cpp", "h", "hpp", "rs", "go", "sh", "ps1", "css" -> "text/plain"
+            else -> null
+        }
+    }
+
+    // ---------- 内部工具 ----------
+
+    private fun loadArchived() {
+        val client = api ?: return
+        if (archivedLoading) return
+        archivedLoading = true
+        scope.launch {
+            try {
+                archivedSessions = client.sessions(archived = true)
+                    .filter { it.archived }
+                    .sortedByDescending { it.updatedAt }
+            } catch (e: ApiException) {
+                notifyError("加载归档失败：" + e.message)
+            } finally {
+                archivedLoading = false
+            }
+        }
+    }
+
+    private fun loadMessages(sessionId: String) {
+        val client = api ?: return
+        messageLoadToken += 1
+        val token = messageLoadToken
+        messagesLoading = true
+        scope.launch {
+            try {
+                val page = client.messages(sessionId, 60)
+                if (token == messageLoadToken && openSessionId == sessionId) {
+                    // 历史返回前刚发出的本地回显不能丢，等持久消息到达后再移除
+                    val known = page.messages.map { it.key }.toSet()
+                    val pending = messages.filter { it.local && !known.contains(it.key) }
+                    messages = if (pending.isEmpty()) page.messages else page.messages + pending
+                    streamingText = null
+                    streamingAttempt = null
+                }
+            } catch (e: ApiException) {
+                notifyError("加载消息失败：" + e.message)
+            } finally {
+                if (token == messageLoadToken) messagesLoading = false
+            }
+        }
+    }
+
+    private fun upsertSession(session: Session) {
+        if (session.id.isEmpty()) return
+        val exists = sessions.any { it.id == session.id }
+        val list = if (exists) {
+            sessions.map { if (it.id == session.id) session else it }
+        } else {
+            sessions + session
+        }
+        sessions = list.sortedByDescending { it.updatedAt }
+        val current = currentSession
+        if (current != null && current.id == session.id) currentSession = session
+    }
+
+    /** 用列表里的最新状态覆盖当前会话（running / title / updatedAt / archived）。 */
+    private fun syncCurrentSession() {
+        val id = openSessionId ?: return
+        val fresh = sessions.firstOrNull { it.id == id }
+            ?: archivedSessions.firstOrNull { it.id == id }
+            ?: return
+        currentSession = fresh
+    }
+
+    fun notifyError(message: String) {
+        noticeSeq += 1
+        notice = UiNotice(noticeSeq, message)
+    }
+
+    /**
+     * 取出尚未展示过的最新提示并标记为已展示（同一条只弹一次）。
+     * 不在这里清空 notice，避免 effect 因状态变化被重启而取消正在显示的 Snackbar。
+     */
+    fun takeNotice(): String? {
+        val item = notice ?: return null
+        if (item.id <= shownNoticeId) return null
+        shownNoticeId = item.id
+        return item.message
+    }
+
+    /** 丢弃当前提示（断开连接时用）。 */
+    fun clearNotice() {
+        notice = null
+    }
+}
+
+/** 附件读取失败；message 已经是可直接展示的中文提示。 */
+private class AttachmentException(override val message: String) : Exception(message)
