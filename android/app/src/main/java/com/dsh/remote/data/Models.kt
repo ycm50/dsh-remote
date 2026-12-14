@@ -121,8 +121,19 @@ data class SessionGroup(
 data class ToolCall(
     val id: String = "",
     val name: String = "",
+    val title: String = "",
+    val kind: String = "",
+    val subtitle: String = "",
     val arguments: String = "",
 ) {
+    /** 桌面端同款标题；Host 没给时退回工具名。 */
+    val displayTitle: String
+        get() = title.ifBlank { name.ifBlank { "tool" } }
+
+    /** 这次调用干了什么（Host 给的 subtitle）；为空时由 ChatItems 用参数首行兜底。 */
+    val displaySubtitle: String
+        get() = subtitle.trim()
+
     companion object {
         fun fromArray(array: JSONArray?): List<ToolCall> {
             if (array == null) return emptyList()
@@ -133,7 +144,50 @@ data class ToolCall(
                     ToolCall(
                         id = item.optString("id"),
                         name = item.optString("name"),
+                        title = item.optString("title"),
+                        kind = item.optString("kind"),
+                        subtitle = item.optString("subtitle"),
                         arguments = item.optString("arguments"),
+                    )
+                )
+            }
+            return result
+        }
+    }
+}
+
+/**
+ * Message.images 里的一项：用户消息中的图片附件引用（不含像素数据）。
+ * 像素要按 id 再去 POST /api/sessions/{id}/image 取回，见 Api.image。
+ */
+data class MessageImage(
+    val id: String = "",
+    val mediaType: String = "image/png",
+    val bytes: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    val name: String = "",
+) {
+    /** 请求 /image 时不能把空 mediaType 发过去，服务端按 image/png 兜底。 */
+    val requestMediaType: String
+        get() = mediaType.trim().ifBlank { "image/png" }
+
+    companion object {
+        fun fromArray(array: JSONArray?): List<MessageImage> {
+            if (array == null) return emptyList()
+            val result = ArrayList<MessageImage>(array.length())
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val id = item.optString("id")
+                if (id.isEmpty()) continue
+                result.add(
+                    MessageImage(
+                        id = id,
+                        mediaType = item.optString("mediaType").ifBlank { "image/png" },
+                        bytes = item.optLong("bytes", 0L),
+                        width = item.optInt("width", 0),
+                        height = item.optInt("height", 0),
+                        name = item.optString("name"),
                     )
                 )
             }
@@ -155,8 +209,10 @@ data class Message(
     val time: Long = 0L,
     val synthetic: Boolean = false,
     val toolCalls: List<ToolCall> = emptyList(),
+    val images: List<MessageImage> = emptyList(),
     val toolCallId: String? = null,
     val toolName: String? = null,
+    val toolTitle: String? = null,
     val isError: Boolean = false,
     val interrupted: Boolean = false,
     val turn: Int = 0,
@@ -179,8 +235,10 @@ data class Message(
             time = json.optLong("time", 0L),
             synthetic = json.optBoolean("synthetic", false),
             toolCalls = ToolCall.fromArray(json.optJSONArray("toolCalls")),
+            images = MessageImage.fromArray(json.optJSONArray("images")),
             toolCallId = json.optStringOrNull("toolCallId"),
             toolName = json.optStringOrNull("toolName"),
+            toolTitle = json.optStringOrNull("toolTitle"),
             isError = json.optBoolean("isError", false),
             interrupted = json.optBoolean("interrupted", false),
             turn = json.optInt("turn", 0),

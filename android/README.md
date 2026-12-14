@@ -30,9 +30,11 @@ app/src/main/java/com/dsh/remote/
   ui/Theme.kt  ui/Format.kt  主题；相对时间 / HH:mm / 轮次用时
   ui/ConnectScreen.kt        连接页（ping 探活 + token 校验）
   ui/SessionListScreen.kt    工作区分组的会话列表 + 已归档视图（长按归档）
+  ui/SettingsScreen.kt       设置页（连接 / 图片缓存 / 关于，全屏可滚动）
   ui/ChatScreen.kt           消息流 / markdown / 工具调用 / 轮次分隔 / 附件输入 / 发送 / 停止
-  ui/ChatItems.kt            消息 -> 渲染项（轮次头、工具调用与 tool 输出配对）
+  ui/ChatItems.kt            消息 -> 渲染项（轮次头、工具调用按 kind 分组、tool 输出配对）
   ui/Markdown.kt             轻量 markdown 渲染（**粗体**、`代码`、## 标题、- 列表、``` 代码块）
+  data/ImageCache.kt         消息图片磁盘缓存（<filesDir>/tmp/graphs）
 ```
 
 ## 与协议的对应
@@ -49,6 +51,8 @@ app/src/main/java/com/dsh/remote/
 | `POST /api/sessions/{id}/unarchive` | 已归档视图长按「取消归档」 |
 | `GET /api/sessions/{id}/messages?limit=60` | 进入聊天拉历史，按 `seq` 升序 |
 | `POST /api/sessions/{id}/messages` | 发送，`{"text":…,"mode":"queue","images":[…],"files":[…]}`，本地乐观回显；附件 base64 直塞 JSON |
+| `Message.images` + `POST /api/sessions/{id}/image` | 气泡内缩略图：内存 → 磁盘（tmp/graphs）→ 网络；点开全屏大图 |
+| `Message.toolCalls[].kind/subtitle` | 工具行按 kind 分组，组头「运行命令 ×3」，组内显示 subtitle + 工具名 |
 | `POST /api/sessions/{id}/cancel` | 顶栏「停止」，仅 `running=true` 时出现 |
 | `GET /api/events` | `SseClient`，处理 hello/sessions/session/removed/message/delta/delta-end/status/title/error；`sessions`/`session` 帧会同时重算分组与归档列表 |
 
@@ -60,12 +64,27 @@ app/src/main/java/com/dsh/remote/
 - 已选附件显示在输入框上方的 chip 里（`图片 · a.png  1.2 MB ×`），点 × 移除；发送按钮在只有附件、没有文字时也可用。
 - 发送成功才清空附件，失败保留（文字输入框在点发送时即清空）。本地回显按服务端占位约定拼 `[图片]` / `[文件]`。
 
+## 消息图片
+
+- 用户消息 `images` 非空时在气泡内渲染缩略图：每张最大 200dp、圆角 8dp、按服务端给的 width/height 等比缩放，一行最多两张，加载中显示 60dp 占位 + spinner，失败显示「重试」。
+- 点任意缩略图弹全屏黑底大图，点任意处关闭；文本里的 `[图片]` 占位保留；`synthetic` 系统注入消息不渲染图片。
+- 取图顺序：内存缓存（`RemoteApp` 内 40 张上限的 map）→ 磁盘 `<filesDir>/tmp/graphs`（文件名 = 安全化图片 id + 扩展名）→ 网络；网络取到的字节回填磁盘并静默忽略写失败。
+- 设置页可看缓存占用/张数并一键清空；开启「仅在 Wi-Fi 下加载图片」后，非 Wi-Fi 只显示可点的占位。
+
+## 设置页
+
+- 会话列表右上角「设置」进入（原「断开」按钮移入设置页），全屏可滚动，返回键回列表。
+- 连接：host / port / token / HTTPS，`保存并重连`（写 Prefs → disconnect → connect）、`断开`，并显示当前连接状态与控制地址。
+- 图片：缓存占用与张数、`清空图片缓存`、`仅在 Wi-Fi 下加载图片`（Prefs `wifiOnlyImages`，默认关）。
+- 关于：应用版本（PackageManager）、桥梁地址说明、GitHub 仓库地址文本。
+
 ## 已知限制
 
 - 只显示最近 60 条历史，未做向前翻页。
 - HTTPS 只切 scheme，不信任自签证书。
 - 应用切后台不断开 SSE，由系统回收。
-- 未处理审批卡片；收到的图片/文件不做预览（服务端已转成 `[图片]` / `[文件]` 文本）。
+- 未处理审批卡片；收到的文件仍只显示 `[文件]` 占位，不做预览。
 - 待发送附件只存在内存里：切会话、返回列表、断开连接都会清空，进程被杀也不恢复；base64 会让 20MB 文件占用约 27MB 字符串内存。
 - markdown 只覆盖粗体、行内代码、标题、无序列表、围栏代码块；表格、链接、嵌套列表按原样文本显示。
 - 工具输出展开上限 3000 字（超出截断并标注原始长度）。
+- 图片磁盘缓存不做过期清理（只在设置页手动清空），单张解码最长边限制 2048px。

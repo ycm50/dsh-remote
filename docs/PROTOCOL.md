@@ -53,7 +53,9 @@
   "isError": false,
   "interrupted": false,
   "turn": 3,
-  "toolName": "bash"
+  "toolName": "bash",
+  "toolTitle": "运行命令",
+  "images": [{ "id": "sha256:…", "mediaType": "image/png", "bytes": 61382, "width": 910, "height": 1287, "name": "" }]
 }
 ```
 
@@ -63,6 +65,9 @@
 - `seq`：会话内单调递增的事件序号，用于历史分页游标。
 - `turn`：所属轮次编号，0 表示未知；客户端用它插入「第 N 轮」分隔。
 - `toolName`：工具结果消息回填的调用名（按 toolCallId 与助手消息配对）。
+- `toolTitle`：工具结果消息回填的类别标题（如「运行命令」）。
+- `images`：消息里的图片附件引用（用户消息常见），客户端用下面的 `/image` 接口取字节。
+- `toolCalls[]` 每项：`{id, name, title, kind, subtitle, arguments}`；`kind` 取 `command/web/read/edit/search/todo/agent/file/tool`，`subtitle` 是这次调用干了什么。
 
 ## REST 接口
 
@@ -78,6 +83,7 @@
 | POST | `/api/sessions/{id}/messages` | 发消息，body `{"text":"...","mode":"queue","images":[...],"files":[...]}`（`mode` 可省略，`steer` 表示插话），返回 `{"accepted":true}` |
 | POST | `/api/sessions/{id}/cancel` | 停止当前 turn，返回 `{"accepted":true}` |
 | POST | `/api/sessions/{id}/rename` | body `{"title":"新标题"}`，返回 `{"title":"..."}` |
+| POST | `/api/sessions/{id}/image` | body 为 Message.images 里的一项，返回 `{"mediaType","data"(base64)}` |
 | POST | `/api/sessions/{id}/archive` | body `{"stopActivity":true}`，归档会话；运行中的会话需 `stopActivity` |
 | POST | `/api/sessions/{id}/unarchive` | 取消归档 |
 | GET | `/api/events` | SSE 实时流，见下 |

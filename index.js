@@ -6,7 +6,7 @@ import { createControlServer } from './lib/control.js'
 
 export const name = 'dsh-remote'
 /** Host services the bridge cannot run without. */
-export const inject = ['sessionController', 'sessionQuery', 'workspaceRegistry', 'fileUploads']
+export const inject = ['sessionController', 'sessionQuery', 'workspaceRegistry', 'fileUploads', 'tools']
 
 /**
  * Activate the bridge on this Host.

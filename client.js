@@ -30,6 +30,25 @@ window.__ModuleLoader__.load({
       return DEFAULT_CONTROL
     }
 
+    function copyText(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text)
+      return new Promise((resolve, reject) => {
+        try {
+          const area = document.createElement('textarea')
+          area.value = text
+          area.style.position = 'fixed'
+          area.style.opacity = '0'
+          document.body.appendChild(area)
+          area.select()
+          document.execCommand('copy')
+          document.body.removeChild(area)
+          resolve()
+        } catch (e) {
+          reject(e)
+        }
+      })
+    }
+
     function request(path, init) {
       return fetch(controlBase() + path, {
         ...init,
@@ -117,6 +136,15 @@ window.__ModuleLoader__.load({
           h('div', { style: styles.row },
             h('div', { style: styles.label }, '访问 Token'),
             h('button', { style: styles.button, onClick: () => setShowToken(!showToken) }, showToken ? '隐藏' : '显示'),
+            h('button', {
+              style: styles.button,
+              onClick: () => {
+                const value = state ? state.token : ''
+                copyText(value)
+                  .then(() => { setNotice('Token 已复制'); setError('') })
+                  .catch(() => setError('复制失败，请手动选择文本复制'))
+              },
+            }, '复制'),
             h('button', {
               style: { ...styles.button, ...styles.primary },
               disabled: busy,

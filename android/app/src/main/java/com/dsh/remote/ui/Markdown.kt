@@ -20,6 +20,8 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 
@@ -32,6 +34,10 @@ internal sealed interface MdBlock {
     data class Bullet(val indent: Int, val text: String) : MdBlock
 
     data class Code(val language: String, val code: String) : MdBlock
+
+    data class Table(val rows: List<String>) : MdBlock
+
+    data object Rule : MdBlock
 }
 
 /** 按行切块；遇到无法识别的语法原样保留为段落。 */
@@ -82,10 +88,32 @@ internal fun parseMarkdown(source: String): List<MdBlock> {
                 continue
             }
         }
+        if (isRule(trimmed)) {
+            flushParagraph()
+            blocks.add(MdBlock.Rule)
+            index += 1
+            continue
+        }
+        if (trimmed.startsWith("|")) {
+            flushParagraph()
+            val rows = ArrayList<String>()
+            while (index < lines.size && lines[index].trim().startsWith("|")) {
+                rows.add(lines[index].trim())
+                index += 1
+            }
+            blocks.add(MdBlock.Table(rows))
+            continue
+        }
         if (isBulletLine(trimmed)) {
             flushParagraph()
             val indent = (raw.length - raw.trimStart().length) / 2
-            blocks.add(MdBlock.Bullet(indent, trimmed))
+            blocks.add(MdBlock.Bullet(indent, stripBullet(trimmed)))
+            index += 1
+            continue
+        }
+        if (trimmed.startsWith(">")) {
+            flushParagraph()
+            blocks.add(MdBlock.Paragraph("▏ " + trimmed.removePrefix(">").trim()))
             index += 1
             continue
         }
@@ -104,11 +132,51 @@ private fun isBulletLine(line: String): Boolean {
     return digits > 0 && digits + 1 < line.length && line[digits] == '.' && line[digits + 1] == ' '
 }
 
-/** 行内格式：**粗体** 与 `代码`，其余原样输出。 */
+private fun isRule(line: String): Boolean {
+    if (line.length < 3) return false
+    if (line.all { it == '-' } || line.all { it == '*' } || line.all { it == '_' }) return true
+    return false
+}
+
+private fun stripBullet(line: String): String {
+    for (marker in listOf("- ", "* ", "+ ")) {
+        if (line.startsWith(marker)) return line.drop(marker.length).trim()
+    }
+    var digits = 0
+    while (digits < line.length && line[digits] in '0'..'9') digits += 1
+    if (digits > 0 && digits + 1 < line.length && line[digits] == '.' && line[digits + 1] == ' ') {
+        return line.drop(digits + 2).trim()
+    }
+    return line
+}
+
+/** 行内格式：**粗体**、*斜体*、`代码`、[文本](链接)，其余原样输出。 */
 private fun buildInline(text: String, codeBackground: Color, codeColor: Color): AnnotatedString =
     buildAnnotatedString {
         var index = 0
         while (index < text.length) {
+            if (text[index] == '[') {
+                val close = text.indexOf(']', index + 1)
+                val open = if (close > 0) text.indexOf('(', close + 1) else -1
+                val end = if (open > 0) text.indexOf(')', open + 1) else -1
+                if (close > index + 1 && open == close + 1 && end > open + 1) {
+                    withStyle(SpanStyle(color = codeColor, textDecoration = TextDecoration.Underline)) {
+                        append(text.substring(index + 1, close))
+                    }
+                    index = end + 1
+                    continue
+                }
+            }
+            if (text[index] == '*' && !text.startsWith("**", index)) {
+                val end = text.indexOf('*', index + 1)
+                if (end > index + 1 && !text.startsWith("**", end)) {
+                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                        append(text.substring(index + 1, end))
+                    }
+                    index = end + 1
+                    continue
+                }
+            }
             if (text.startsWith("**", index)) {
                 val end = text.indexOf("**", index + 2)
                 if (end > index + 2) {
@@ -188,7 +256,31 @@ fun MarkdownText(
                 }
 
                 is MdBlock.Code -> CodeBlockView(block)
+
+                is MdBlock.Table -> MonospaceBlock(block.rows.joinToString("\n").trimEnd())
+
+                is MdBlock.Rule -> androidx.compose.material3.HorizontalDivider(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun MonospaceBlock(text: String) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(8.dp),
+    ) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
         }
     }
 }

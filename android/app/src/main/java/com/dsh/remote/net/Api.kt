@@ -1,6 +1,10 @@
 package com.dsh.remote.net
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
 import com.dsh.remote.data.Message
+import com.dsh.remote.data.MessageImage
 import com.dsh.remote.data.MessagesPage
 import com.dsh.remote.data.PendingAttachment
 import com.dsh.remote.data.Session
@@ -215,8 +219,41 @@ class Api(val info: ConnectionInfo) {
         request(method = "POST", path = "/api/sessions/" + segment(id) + "/unarchive")
     }
 
+    /**
+     * POST /api/sessions/{id}/image，只取回图片字节（调用方负责解码与按需落盘）。
+     * 服务端返回 {mediaType, data}，data 为 base64；data 为空、base64 非法都抛 ApiException。
+     */
+    suspend fun imageBytes(id: String, ref: MessageImage): ByteArray = withContext(Dispatchers.IO) {
+        if (ref.id.isEmpty()) throw ApiException(-1, "图片引用为空", ApiException.Kind.OTHER)
+        val body = JSONObject()
+            .put("id", ref.id)
+            .put("mediaType", ref.requestMediaType)
+            .put("bytes", ref.bytes)
+            .put("width", ref.width)
+            .put("height", ref.height)
+        if (ref.name.isNotEmpty()) body.put("name", ref.name)
+        val json = request(method = "POST", path = "/api/sessions/" + segment(id) + "/image", body = body)
+        val data = json.optString("data")
+        if (data.isEmpty()) throw ApiException(-1, "服务器没有返回图片数据", ApiException.Kind.OTHER)
+        val bytes = try {
+            Base64.decode(data, Base64.DEFAULT)
+        } catch (e: IllegalArgumentException) {
+            throw ApiException(-1, "图片数据不是合法的 base64", ApiException.Kind.OTHER)
+        }
+        if (bytes.isEmpty()) throw ApiException(-1, "图片数据为空", ApiException.Kind.OTHER)
+        bytes
+    }
+
+    /** 取回并解码成 Bitmap；失败抛 ApiException。 */
+    suspend fun image(id: String, ref: MessageImage): Bitmap {
+        val bytes = imageBytes(id, ref)
+        return decodeImageBytes(bytes)
+            ?: throw ApiException(-1, "图片格式无法识别", ApiException.Kind.OTHER)
+    }
+
     /** SSE 事件流地址；鉴权用 Authorization 头，不把 token 拼进 query。 */
     fun eventsUrl(): String = if (info.baseUrl.isEmpty()) "" else info.baseUrl + "/api/events"
+
 
     private suspend fun request(
         method: String,
@@ -321,5 +358,33 @@ class Api(val info: ConnectionInfo) {
         private const val CONNECT_TIMEOUT_MS = 8000
         private const val READ_TIMEOUT_MS = 20000
         private const val USER_AGENT = "DshRemote/1.0 (Android); API 1"
+    }
+}
+
+/**
+ * 把图片字节解码成 Bitmap；最长边超过 maxDimension 时按 2 的幂降采样，
+ * 避免一张手机原图（4000×3000，ARGB_8888 约 48MB）直接把进程打爆。
+ * 返回 null 表示不是可识别的图片；调用方应放在 IO 线程上执行。
+ */
+internal fun decodeImageBytes(bytes: ByteArray, maxDimension: Int = 2048): Bitmap? {
+    if (bytes.isEmpty() || maxDimension <= 0) return null
+    val bounds = BitmapFactory.Options()
+    bounds.inJustDecodeBounds = true
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (
+        bounds.outWidth / (sample * 2) >= maxDimension ||
+        bounds.outHeight / (sample * 2) >= maxDimension
+    ) {
+        sample *= 2
+    }
+    val options = BitmapFactory.Options()
+    options.inSampleSize = sample
+    options.inPreferredConfig = Bitmap.Config.ARGB_8888
+    return try {
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    } catch (e: OutOfMemoryError) {
+        null
     }
 }

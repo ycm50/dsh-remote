@@ -121,9 +121,9 @@ fun SessionListScreen(app: RemoteApp, onExit: () -> Unit) {
                         TextButton(onClick = { app.switchArchived(true) }) {
                             Text("已归档")
                         }
-                        TextButton(onClick = { app.disconnect() }) {
-                            Text("断开")
-                        }
+                    }
+                    TextButton(onClick = { app.openSettings() }) {
+                        Text("设置")
                     }
                 },
             )

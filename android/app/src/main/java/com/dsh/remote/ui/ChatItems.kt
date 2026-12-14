@@ -29,7 +29,17 @@ internal sealed interface ChatItem {
     data class AssistantMessageItem(
         override val key: String,
         val message: Message,
-        val tools: List<ToolRun>,
+    ) : ChatItem
+
+    /**
+     * 一组连续同类工具调用（一条 assistant 消息内按顺序切分）。
+     * label 是组头（如「运行命令」），runs.size > 1 时显示为「运行命令 ×3」。
+     */
+    data class ToolGroupItem(
+        override val key: String,
+        val kind: String,
+        val label: String,
+        val runs: List<ToolRun>,
     ) : ChatItem
 
     data class NoticeItem(
@@ -112,11 +122,54 @@ internal fun buildChatItems(
                     if (paired != null) pairedToolKeys.add(paired.key)
                     runs.add(ToolRun(call, paired))
                 }
-                result.add(ChatItem.AssistantMessageItem(message.key, message, runs))
+                // 正文（含思考）单独一项；没有正文也没有中止标记时不占位。
+                if (message.text.isNotBlank() || message.reasoning.isNotBlank() || message.interrupted) {
+                    result.add(ChatItem.AssistantMessageItem(message.key, message))
+                }
+                // 工具调用按「连续同 kind」切组，顺序与原始 toolCalls 一致。
+                var start = 0
+                var groupIndex = 0
+                while (start < runs.size) {
+                    val kind = runs[start].call.kind.ifBlank { "tool" }
+                    var end = start + 1
+                    while (end < runs.size && runs[end].call.kind.ifBlank { "tool" } == kind) {
+                        end += 1
+                    }
+                    val slice = ArrayList(runs.subList(start, end))
+                    result.add(
+                        ChatItem.ToolGroupItem(
+                            key = message.key + "-tg" + groupIndex.toString(),
+                            kind = kind,
+                            label = toolGroupLabel(kind, slice),
+                            runs = slice,
+                        )
+                    )
+                    groupIndex += 1
+                    start = end
+                }
             }
         }
     }
     return result
+}
+
+/** 组头文案：优先按 kind 取桌面端同名小标题；老服务端不给 kind 时退回第一条的标题。 */
+internal fun toolGroupLabel(kind: String, runs: List<ToolRun>): String {
+    if (kind == "tool" && runs.all { it.call.kind.isBlank() }) {
+        val title = runs.firstOrNull()?.call?.displayTitle.orEmpty()
+        if (title.isNotEmpty()) return title
+    }
+    return when (kind) {
+        "command" -> "运行命令"
+        "web" -> "网络搜索"
+        "read" -> "读取文件"
+        "edit" -> "编辑文件"
+        "search" -> "搜索文件"
+        "todo" -> "更新任务"
+        "agent" -> "派生智能体"
+        "file" -> "展示文件"
+        else -> "工具调用"
+    }
 }
 
 /** 工具参数预览：取第一行压成单行并截断。 */

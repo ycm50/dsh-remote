@@ -4,10 +4,14 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -52,14 +56,23 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.dsh.remote.data.AttachmentKind
 import com.dsh.remote.data.Message
+import com.dsh.remote.data.MessageImage
 import com.dsh.remote.data.PendingAttachment
 import com.dsh.remote.data.RemoteApp
 
@@ -210,7 +223,7 @@ fun ChatScreen(app: RemoteApp) {
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             items(chatItems, key = { it.key }) { entry ->
-                                ChatItemView(entry)
+                                ChatItemView(entry, app, session.id)
                             }
                             if (streamingText != null) {
                                 item(key = "streaming") {
@@ -244,13 +257,14 @@ fun ChatScreen(app: RemoteApp) {
 }
 
 @Composable
-private fun ChatItemView(item: ChatItem) {
+private fun ChatItemView(item: ChatItem, app: RemoteApp, sessionId: String) {
     when (item) {
         is ChatItem.TurnHeader -> TurnHeaderView(item)
-        is ChatItem.UserMessageItem -> UserMessageView(item.message)
-        is ChatItem.AssistantMessageItem -> AssistantMessageView(item.message, item.tools)
+        is ChatItem.UserMessageItem -> UserMessageView(item.message, app, sessionId)
+        is ChatItem.AssistantMessageItem -> AssistantMessageView(item.message)
+        is ChatItem.ToolGroupItem -> ToolGroupView(item, app, sessionId)
         is ChatItem.NoticeItem -> NoticeView(item.message)
-        is ChatItem.ToolOutputItem -> ToolOutputItemView(item.message)
+        is ChatItem.ToolOutputItem -> ToolOutputItemView(item.message, app, sessionId)
     }
 }
 
@@ -285,13 +299,15 @@ private fun TurnHeaderView(item: ChatItem.TurnHeader) {
 }
 
 @Composable
-private fun UserMessageView(message: Message) {
+private fun UserMessageView(message: Message, app: RemoteApp, sessionId: String) {
+    // 系统注入消息同样可以带图片（document_render 等），一并渲染。
+    val showImages = message.images.isNotEmpty()
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.End,
     ) {
         Surface(
-            modifier = Modifier.widthIn(max = 320.dp),
+            modifier = Modifier.widthIn(max = if (showImages) 420.dp else 320.dp),
             shape = RoundedCornerShape(14.dp),
             color = MaterialTheme.colorScheme.primaryContainer,
         ) {
@@ -304,11 +320,22 @@ private fun UserMessageView(message: Message) {
                     )
                     Spacer(Modifier.height(4.dp))
                 }
-                Text(
-                    text = message.text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
+                if (showImages) {
+                    // 图片显示在文本上方，[图片] 占位文本照旧保留。
+                    MessageImagesView(
+                        images = message.images,
+                        sessionId = sessionId,
+                        app = app,
+                    )
+                    if (message.text.isNotBlank()) Spacer(Modifier.height(6.dp))
+                }
+                if (message.text.isNotBlank()) {
+                    Text(
+                        text = message.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
                 if (message.local) {
                     Spacer(Modifier.height(4.dp))
                     Text(
@@ -331,8 +358,157 @@ private fun UserMessageView(message: Message) {
     }
 }
 
+/**
+ * 气泡内的图片缩略图：一行最多两张，超出换行；每张最大 200dp，按服务端给的尺寸等比缩放。
+ * 点击任意一张弹全屏黑底大图。
+ */
 @Composable
-private fun AssistantMessageView(message: Message, tools: List<ToolRun>) {
+private fun MessageImagesView(images: List<MessageImage>, sessionId: String, app: RemoteApp) {
+    var viewer by remember { mutableStateOf<ImageBitmap?>(null) }
+    val gap = 6.dp
+    BoxWithConstraints {
+        val cell = minOf(200.dp, (maxWidth - gap) / 2)
+        Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+            for (row in images.chunked(2)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    for (image in row) {
+                        MessageImageView(
+                            image = image,
+                            sessionId = sessionId,
+                            app = app,
+                            maxCell = cell,
+                            onOpen = { bitmap -> viewer = bitmap },
+                        )
+                    }
+                }
+            }
+        }
+    }
+    val shown = viewer
+    if (shown != null) {
+        FullScreenImage(bitmap = shown, onDismiss = { viewer = null })
+    }
+}
+
+/** 单张缩略图：加载中显示 60dp 占位 + spinner；失败显示「重试」；成功后按比例显示。 */
+@Composable
+private fun MessageImageView(
+    image: MessageImage,
+    sessionId: String,
+    app: RemoteApp,
+    maxCell: Dp,
+    onOpen: (ImageBitmap) -> Unit,
+) {
+    val bitmap = app.imageFor(sessionId, image)
+    val error = app.imageError(sessionId, image)
+    val loading = app.imageLoading(sessionId, image)
+    // 开了「仅 Wi-Fi」且当前不是 Wi-Fi 时不自动拉图，只显示可点的占位。
+    val autoAllowed = app.canAutoLoadImages()
+    val retry = { app.ensureImage(sessionId, image) }
+
+    LaunchedEffect(sessionId, image.id, autoAllowed) {
+        if (autoAllowed && app.imageFor(sessionId, image) == null) retry()
+    }
+
+    val shape = RoundedCornerShape(8.dp)
+    when {
+        bitmap != null -> {
+            val size = imageCellSize(image, maxCell)
+            Image(
+                bitmap = bitmap,
+                contentDescription = image.name.ifBlank { "图片" },
+                modifier = Modifier
+                    .size(size.first, size.second)
+                    .clip(shape)
+                    .clickable { onOpen(bitmap) },
+                contentScale = ContentScale.Crop,
+            )
+        }
+
+        error != null -> {
+            Box(
+                modifier = Modifier
+                    .size(60.dp)
+                    .clip(shape)
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .clickable { retry() },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "重试",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+
+        else -> {
+            Box(
+                modifier = Modifier
+                    .size(60.dp)
+                    .clip(shape)
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .clickable(enabled = !autoAllowed) { retry() },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (autoAllowed || loading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                    )
+                } else {
+                    Text(
+                        text = "点开",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 点开大图：黑底全屏，点任意处关闭。 */
+@Composable
+private fun FullScreenImage(bitmap: ImageBitmap, onDismiss: () -> Unit) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .pointerInput(Unit) { detectTapGestures { onDismiss() } },
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = "图片预览",
+                modifier = Modifier.fillMaxWidth(),
+                contentScale = ContentScale.Fit,
+            )
+        }
+    }
+}
+
+/**
+ * 缩略图尺寸：按 width/height 等比缩到 maxCell 以内（不放大）；
+ * 服务端没给尺寸时退回正方形占位。
+ */
+private fun imageCellSize(image: MessageImage, maxCell: Dp): Pair<Dp, Dp> {
+    val width = image.width
+    val height = image.height
+    if (width <= 0 || height <= 0) {
+        val side = minOf(maxCell, 140.dp)
+        return side to side
+    }
+    val scale = minOf(maxCell.value / width.toFloat(), maxCell.value / height.toFloat(), 1f)
+    return (width * scale).dp to (height * scale).dp
+}
+
+@Composable
+private fun AssistantMessageView(message: Message) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.Start,
@@ -346,12 +522,6 @@ private fun AssistantMessageView(message: Message, tools: List<ToolRun>) {
                 markdown = message.text,
                 modifier = Modifier.fillMaxWidth(),
             )
-        }
-        if (tools.isNotEmpty()) {
-            Spacer(Modifier.height(6.dp))
-            for (run in tools) {
-                ToolCallBlock(run)
-            }
         }
         if (message.interrupted) {
             Spacer(Modifier.height(4.dp))
@@ -387,16 +557,45 @@ private fun ReasoningSection(reasoning: String) {
     }
 }
 
+/** 一组工具调用：组头（运行命令 ×3）+ 组内每行，组与组之间额外留 8dp。 */
 @Composable
-private fun ToolCallBlock(run: ToolRun) {
-    var argumentsExpanded by remember { mutableStateOf(false) }
-    var outputExpanded by remember { mutableStateOf(false) }
-    val arguments = run.call.arguments.trim()
-    val preview = previewArguments(arguments)
+private fun ToolGroupView(group: ChatItem.ToolGroupItem, app: RemoteApp, sessionId: String) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp),
+            .padding(bottom = 8.dp),
+    ) {
+        Text(
+            text = if (group.runs.size > 1) {
+                group.label + " ×" + group.runs.size.toString()
+            } else {
+                group.label
+            },
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(2.dp))
+        for (run in group.runs) {
+            ToolCallBlock(run, app, sessionId)
+        }
+    }
+}
+
+/**
+ * 单条工具调用：标题 + 灰色小字工具名 + subtitle（没有就退回参数首行预览）。
+ * 点击展开完整参数；输出沿用「输出 N 字 · 点击展开」。
+ */
+@Composable
+private fun ToolCallBlock(run: ToolRun, app: RemoteApp, sessionId: String) {
+    var argumentsExpanded by remember(run.call.id) { mutableStateOf(false) }
+    var outputExpanded by remember(run.call.id) { mutableStateOf(false) }
+    val arguments = run.call.arguments.trim()
+    val subtitle = run.call.displaySubtitle.ifEmpty { previewArguments(arguments, 70) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, top = 3.dp),
     ) {
         Row(
             modifier = Modifier
@@ -410,23 +609,42 @@ private fun ToolCallBlock(run: ToolRun) {
                 color = MaterialTheme.colorScheme.primary,
             )
             Spacer(Modifier.width(6.dp))
-            Text(
-                text = run.call.name.ifBlank { "tool" },
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            if (!argumentsExpanded && preview.isNotEmpty()) {
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = preview,
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = run.call.displayTitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (run.call.title.isNotBlank() && run.call.name.isNotBlank()) {
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = run.call.name,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (subtitle.isNotEmpty()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = if (argumentsExpanded) 4 else 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = if (argumentsExpanded) "▾" else "▸",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         if (argumentsExpanded) {
             if (arguments.isNotEmpty()) {
@@ -462,6 +680,10 @@ private fun ToolCallBlock(run: ToolRun) {
             } else {
                 MaterialTheme.colorScheme.onSurfaceVariant
             }
+            if (result.images.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                MessageImagesView(images = result.images, sessionId = sessionId, app = app)
+            }
             Spacer(Modifier.height(4.dp))
             Text(
                 text = when {
@@ -496,7 +718,7 @@ private fun ToolCallBlock(run: ToolRun) {
 }
 
 @Composable
-private fun ToolOutputItemView(message: Message) {
+private fun ToolOutputItemView(message: Message, app: RemoteApp, sessionId: String) {
     var expanded by remember { mutableStateOf(false) }
     val text = message.text.trim()
     val color = if (message.isError) {
@@ -510,11 +732,15 @@ private fun ToolOutputItemView(message: Message) {
             .padding(vertical = 2.dp),
     ) {
         Text(
-            text = "⏺ " + (message.toolName ?: "tool") + (if (expanded) " · 收起输出" else " · 展开输出 (" + text.length.toString() + " 字)"),
+            text = "⏺ " + (message.toolTitle?.takeIf { it.isNotBlank() } ?: message.toolName ?: "tool") + (if (expanded) " · 收起输出" else " · 展开输出 (" + text.length.toString() + " 字)"),
             modifier = Modifier.clickable { expanded = !expanded },
             style = MaterialTheme.typography.labelSmall,
             color = color,
         )
+        if (message.images.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            MessageImagesView(images = message.images, sessionId = sessionId, app = app)
+        }
         if (expanded && text.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))
             Surface(

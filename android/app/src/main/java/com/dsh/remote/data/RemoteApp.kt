@@ -2,16 +2,22 @@ package com.dsh.remote.data
 
 import android.content.ContentResolver
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import com.dsh.remote.net.Api
 import com.dsh.remote.net.ApiException
 import com.dsh.remote.net.ConnectionInfo
 import com.dsh.remote.net.SseClient
+import com.dsh.remote.net.decodeImageBytes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -30,6 +36,9 @@ private const val MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 
 /** 一次最多附带的文件数。 */
 private const val MAX_ATTACHMENTS = 8
+
+/** 图片缓存上限：超过后按加载顺序淘汰最早的，避免长会话把内存吃满。 */
+private const val MAX_CACHED_IMAGES = 40
 
 /** 一次性提示（Snackbar 用），id 保证同文本重复出现也能再次弹出。 */
 data class UiNotice(
@@ -67,6 +76,12 @@ object RemoteApp {
     var serverName by mutableStateOf("")
         private set
     var serverVersion by mutableStateOf("")
+        private set
+
+    // ---------- 设置页 ----------
+
+    /** 是否显示全屏设置页（从会话列表右上角进入）。 */
+    var showSettings by mutableStateOf(false)
         private set
 
     // ---------- 工作区 ----------
@@ -117,6 +132,31 @@ object RemoteApp {
         private set
     /** 正在读取所选文件（读盘在 IO 线程，期间禁用再次添加）。 */
     var attachmentBusy by mutableStateOf(false)
+        private set
+
+    // ---------- 消息图片 ----------
+
+    /** 图片缓存：key = sessionId + ':' + image.id；null 表示还没成功加载。 */
+    private val images = mutableStateMapOf<String, ImageBitmap?>()
+    /** 正在请求中的图片，UI 用它显示占位 spinner。 */
+    private val imageLoadingKeys = mutableStateMapOf<String, Boolean>()
+    /** 最近一次加载失败的原因，UI 显示「点击重试」。 */
+    private val imageErrors = mutableStateMapOf<String, String>()
+    /** 去重：同一张图同时只发一个请求。 */
+    private val imageInFlight = HashSet<String>()
+    /** 缓存淘汰顺序（先进先出）。 */
+    private val imageOrder = ArrayDeque<String>()
+    /** 断开连接时自增，用来丢弃上一轮连接的迟到响应。 */
+    private var imageGeneration = 0
+    /** 应用上下文：磁盘缓存与「仅 Wi-Fi」判断需要，MainActivity 启动时绑定。 */
+    private var appContext: Context? = null
+    /** 磁盘图片缓存占用（设置页显示）。 */
+    var imageCacheBytes by mutableStateOf(0L)
+        private set
+    var imageCacheCount by mutableStateOf(0)
+        private set
+    /** 仅在 Wi-Fi 下自动加载图片；与 Prefs.wifiOnlyImages 同步。 */
+    var wifiOnlyImages by mutableStateOf(false)
         private set
 
     // ---------- 分组 ----------
@@ -205,6 +245,30 @@ object RemoteApp {
         connectError = null
     }
 
+    /** MainActivity 启动时绑定应用上下文，恢复图片偏好并统计磁盘缓存。 */
+    fun bind(context: Context) {
+        if (appContext != null) return
+        val app = context.applicationContext
+        appContext = app
+        wifiOnlyImages = Prefs.get(app).wifiOnlyImages()
+        refreshImageCacheStats()
+    }
+
+    /** 设置页「保存并重连」：先断开旧连接（清空列表 / 会话 / 图片内存缓存），再用新参数连接。 */
+    fun reconnect(info: ConnectionInfo) {
+        disconnect()
+        connect(info)
+    }
+
+    fun openSettings() {
+        showSettings = true
+        refreshImageCacheStats()
+    }
+
+    fun closeSettings() {
+        showSettings = false
+    }
+
     fun disconnect() {
         sse?.close()
         sse = null
@@ -232,6 +296,7 @@ object RemoteApp {
         streamingAttempt = null
         pendingAttachments = emptyList()
         attachmentBusy = false
+        clearImages()
         clearNotice()
         shownNoticeId = noticeSeq
         messageLoadToken += 1
@@ -458,6 +523,171 @@ object RemoteApp {
 
     fun clearAttachments() {
         pendingAttachments = emptyList()
+    }
+
+    // ---------- 消息图片 ----------
+
+    private fun imageKey(sessionId: String, ref: MessageImage): String =
+        sessionId + ":" + ref.id
+
+    /** 已缓存的图片；null 表示还没加载成功（见 ensureImage / imageLoading / imageError）。 */
+    fun imageFor(sessionId: String, ref: MessageImage): ImageBitmap? {
+        if (sessionId.isEmpty() || ref.id.isEmpty()) return null
+        return images[imageKey(sessionId, ref)]
+    }
+
+    fun imageLoading(sessionId: String, ref: MessageImage): Boolean {
+        if (sessionId.isEmpty() || ref.id.isEmpty()) return false
+        return imageLoadingKeys[imageKey(sessionId, ref)] == true
+    }
+
+    fun imageError(sessionId: String, ref: MessageImage): String? {
+        if (sessionId.isEmpty() || ref.id.isEmpty()) return null
+        return imageErrors[imageKey(sessionId, ref)]
+    }
+
+    /**
+     * 首次显示时触发加载，顺序为内存 → 磁盘（tmp/graphs）→ 网络；
+     * 请求中不重复发起，失败后再次调用即重试。磁盘与网络字节都在 IO 线程解码。
+     */
+    fun ensureImage(sessionId: String, ref: MessageImage) {
+        if (sessionId.isEmpty() || ref.id.isEmpty()) return
+        val client = api ?: return
+        val key = imageKey(sessionId, ref)
+        if (images[key] != null) return
+        if (!imageInFlight.add(key)) return
+        imageErrors.remove(key)
+        imageLoadingKeys[key] = true
+        val generation = imageGeneration
+        val context = appContext
+        scope.launch {
+            try {
+                // 1) 磁盘缓存命中：解码后回填内存
+                if (context != null) {
+                    val cached = withContext(Dispatchers.IO) { ImageCache.read(context, ref) }
+                    if (cached != null) {
+                        val cachedBitmap = withContext(Dispatchers.IO) { decodeImageBytes(cached) }
+                        if (cachedBitmap != null) {
+                            if (generation == imageGeneration) {
+                                images[key] = cachedBitmap.asImageBitmap()
+                                rememberImage(key)
+                            }
+                            return@launch
+                        }
+                    }
+                }
+                // 2) 网络：取字节 → 静默落盘 → 解码
+                val bytes = client.imageBytes(sessionId, ref)
+                if (context != null) {
+                    withContext(Dispatchers.IO) { ImageCache.write(context, ref, bytes) }
+                }
+                val bitmap = withContext(Dispatchers.IO) { decodeImageBytes(bytes) }
+                if (bitmap == null) {
+                    throw ApiException(-1, "图片格式无法识别", ApiException.Kind.OTHER)
+                }
+                if (generation == imageGeneration) {
+                    images[key] = bitmap.asImageBitmap()
+                    rememberImage(key)
+                }
+                if (context != null) refreshImageCacheStats()
+            } catch (e: ApiException) {
+                if (generation == imageGeneration) imageErrors[key] = e.message
+            } catch (e: Exception) {
+                if (generation == imageGeneration) {
+                    imageErrors[key] = e.message ?: "图片加载失败"
+                }
+            } finally {
+                imageInFlight.remove(key)
+                if (generation == imageGeneration) imageLoadingKeys.remove(key)
+            }
+        }
+    }
+
+    /** 记录加载顺序并淘汰最早的图片；正在请求中的跳过，避免刚淘汰又立刻重下。 */
+    private fun rememberImage(key: String) {
+        if (!imageOrder.contains(key)) imageOrder.addLast(key)
+        while (imageOrder.size > MAX_CACHED_IMAGES) {
+            val oldest = imageOrder.removeFirst()
+            if (imageInFlight.contains(oldest)) {
+                imageOrder.addLast(oldest)
+                break
+            }
+            images.remove(oldest)
+            imageErrors.remove(oldest)
+        }
+    }
+
+    private fun clearImages() {
+        imageGeneration += 1
+        images.clear()
+        imageLoadingKeys.clear()
+        imageErrors.clear()
+        imageInFlight.clear()
+        imageOrder.clear()
+    }
+
+    /** 重新统计磁盘图片缓存（遍历 tmp/graphs），在 IO 线程执行。 */
+    fun refreshImageCacheStats() {
+        val context = appContext ?: return
+        scope.launch {
+            val stats = withContext(Dispatchers.IO) { ImageCache.stats(context) }
+            imageCacheBytes = stats.first
+            imageCacheCount = stats.second
+        }
+    }
+
+    /** 清空内存缓存与磁盘 tmp/graphs，并刷新统计。 */
+    fun clearImageCache() {
+        clearImages()
+        val context = appContext
+        if (context == null) {
+            imageCacheBytes = 0L
+            imageCacheCount = 0
+            return
+        }
+        scope.launch {
+            val removed = withContext(Dispatchers.IO) { ImageCache.clear(context) }
+            val stats = withContext(Dispatchers.IO) { ImageCache.stats(context) }
+            imageCacheBytes = stats.first
+            imageCacheCount = stats.second
+            notifyError("已清空图片缓存（删除 " + removed.toString() + " 个文件）")
+        }
+    }
+
+    /** 「仅在 Wi-Fi 下加载图片」开关：写 Prefs 并立即生效。 */
+    fun updateWifiOnlyImages(enabled: Boolean) {
+        wifiOnlyImages = enabled
+        val context = appContext ?: return
+        Prefs.get(context).setWifiOnlyImages(enabled)
+    }
+
+    /** 是否允许自动加载图片；被「仅 Wi-Fi」挡住时缩略图显示占位，点一下仍可手动加载。 */
+    fun canAutoLoadImages(): Boolean {
+        if (!wifiOnlyImages) return true
+        return isOnWifi()
+    }
+
+    private fun isOnWifi(): Boolean {
+        val context = appContext ?: return true
+        return try {
+            val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (manager == null) {
+                true
+            } else {
+                val network = manager.activeNetwork
+                if (network == null) {
+                    false
+                } else {
+                    val capabilities = manager.getNetworkCapabilities(network)
+                    capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ?: false
+                }
+            }
+        } catch (e: SecurityException) {
+            // 没有 ACCESS_NETWORK_STATE 时按「可以加载」处理，宁可多下也不误拦
+            true
+        } catch (e: Exception) {
+            true
+        }
     }
 
     // ---------- SSE ----------
