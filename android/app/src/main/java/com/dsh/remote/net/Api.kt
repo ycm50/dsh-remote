@@ -110,9 +110,15 @@ class Api(val info: ConnectionInfo) {
         )
     }
 
-    /** archived=false 时服务端默认只返回未归档会话；archived=true 返回全部（含 archived 标记）。 */
-    suspend fun sessions(archived: Boolean = false): List<Session> {
-        val path = if (archived) "/api/sessions?archived=1" else "/api/sessions"
+    /**
+     * archived=false 时服务端默认只返回未归档会话；archived=true 返回全部（含 archived 标记）。
+     * all=true 时同时包含未归入工作区的会话（清理失效缓存时需要全量 id）。
+     */
+    suspend fun sessions(archived: Boolean = false, all: Boolean = false): List<Session> {
+        val params = ArrayList<String>(2)
+        if (archived) params.add("archived=1")
+        if (all) params.add("all=1")
+        val path = if (params.isEmpty()) "/api/sessions" else "/api/sessions?" + params.joinToString("&")
         return Session.fromRoot(request(method = "GET", path = path))
     }
 
@@ -149,6 +155,20 @@ class Api(val info: ConnectionInfo) {
             hasMore = json.optBoolean("hasMore", false),
             cursor = json.optLong("cursor", 0L),
         )
+    }
+
+    /** GET /api/sessions/{id}/session-file：原始 DSH 会话文件（session.v4.jsonl.zstd 字节）。 */
+    suspend fun sessionFile(id: String): ByteArray =
+        rawRequest("/api/sessions/" + segment(id) + "/session-file")
+
+    /**
+     * GET /api/sessions/{id}/session-events?after=seq：缓存缺失的原始 DSH 事件，
+     * 返回 {events:[...], cursor, hasMore}。用于点进会话时的增量同步。
+     */
+    suspend fun sessionEvents(id: String, after: Long, limit: Int = 2000): JSONObject {
+        val path = "/api/sessions/" + segment(id) + "/session-events?after=" + after.toString() +
+            "&limit=" + limit.toString()
+        return request(method = "GET", path = path)
     }
 
     /**

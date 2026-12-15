@@ -100,6 +100,7 @@ fun SettingsScreen(app: RemoteApp, onClose: () -> Unit) {
     LaunchedEffect(Unit) {
         app.refreshImageCacheStats()
         app.refreshTranslationCacheStats()
+        app.refreshSessionCacheStats()
     }
 
     Scaffold(
@@ -367,6 +368,28 @@ fun SettingsScreen(app: RemoteApp, onClose: () -> Unit) {
                     onCheckedChange = { app.updateWifiOnlyImages(it) },
                 )
             }
+
+            HorizontalDivider(Modifier.padding(vertical = 14.dp))
+
+            SectionTitle("会话缓存")
+            InfoRow(
+                label = "缓存占用",
+                value = formatCacheSize(app.sessionCacheBytes) + " · " + app.sessionCacheCount.toString() + " 个会话",
+            )
+            InfoRow("缓存位置", "应用内部存储 tmp/sessions")
+            Spacer(Modifier.height(4.dp))
+            TextButton(
+                onClick = { app.clearMissingSessionCaches() },
+                enabled = !app.sessionCacheClearing,
+            ) {
+                Text(if (app.sessionCacheClearing) "正在清理…" else "清除服务端不存在的会话文件")
+            }
+            Text(
+                text = "按服务端当前会话列表（含归档、未分组）清理；拉取列表失败时不会删除任何文件。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
+            )
 
             HorizontalDivider(Modifier.padding(vertical = 14.dp))
 

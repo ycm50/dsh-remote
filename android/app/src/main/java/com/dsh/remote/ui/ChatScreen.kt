@@ -133,6 +133,7 @@ fun ChatScreen(app: RemoteApp) {
     val itemCount = chatItems.size + (if (streamingText != null) 1 else 0)
     // 交付文件区块固定排在消息流末尾；没有文件时不占位。
     val hasDeliverables = app.deliverables.isNotEmpty()
+    var deliverablesExpanded by remember(session.id) { mutableStateOf(false) }
     val totalCount = itemCount + (if (hasDeliverables) 1 else 0)
     val streamTick = (streamingText?.length ?: 0) / 120
     var pendingJumpTurn by remember(session.id) { mutableStateOf<Int?>(null) }
@@ -144,7 +145,7 @@ fun ChatScreen(app: RemoteApp) {
             if (!scrolling) pinnedToBottom = !listState.canScrollForward
         }
     }
-    LaunchedEffect(totalCount, streamTick, pinnedToBottom) {
+    LaunchedEffect(totalCount, streamTick, pinnedToBottom, deliverablesExpanded) {
         if (pendingJumpTurn != null) return@LaunchedEffect
         if (totalCount > 0) {
             // 当前就在最底部（!canScrollForward）或之前一直钉在底部时，继续跟随；
@@ -305,7 +306,11 @@ fun ChatScreen(app: RemoteApp) {
                             }
                             if (hasDeliverables) {
                                 item(key = "deliverables") {
-                                    DeliverablesSection(app)
+                                    DeliverablesSection(
+                                        app = app,
+                                        expanded = deliverablesExpanded,
+                                        onToggle = { deliverablesExpanded = !deliverablesExpanded },
+                                    )
                                 }
                             }
                         }
@@ -1125,10 +1130,22 @@ private fun AttachmentChip(attachment: PendingAttachment, onRemove: () -> Unit) 
 
 /** 消息流末尾的「交付文件」区块：标题 + 卡片列表。 */
 @Composable
-private fun DeliverablesSection(app: RemoteApp) {
+private fun DeliverablesSection(app: RemoteApp, expanded: Boolean, onToggle: () -> Unit) {
     val context = LocalContext.current
     Column(modifier = Modifier.fillMaxWidth()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggle)
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (expanded) "▾" else "▸",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(4.dp))
             Text(
                 text = "交付文件",
                 style = MaterialTheme.typography.labelMedium,
@@ -1141,21 +1158,29 @@ private fun DeliverablesSection(app: RemoteApp) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = if (expanded) "收起" else "点击展开",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
             if (app.deliverablesLoading) {
                 Spacer(Modifier.width(8.dp))
                 CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp)
             }
         }
-        Spacer(Modifier.height(6.dp))
-        for (file in app.deliverables) {
-            DeliverableCard(
-                file = file,
-                downloading = app.isDeliverableDownloading(file.path),
-                opening = app.isDeliverableOpening(file.path),
-                onDownload = { app.downloadDeliverable(context, file) },
-                onOpen = { app.openDeliverable(context, file) },
-            )
-            Spacer(Modifier.height(8.dp))
+        if (expanded) {
+            Spacer(Modifier.height(6.dp))
+            for (file in app.deliverables) {
+                DeliverableCard(
+                    file = file,
+                    downloading = app.isDeliverableDownloading(file.path),
+                    opening = app.isDeliverableOpening(file.path),
+                    onDownload = { app.downloadDeliverable(context, file) },
+                    onOpen = { app.openDeliverable(context, file) },
+                )
+                Spacer(Modifier.height(8.dp))
+            }
         }
     }
 }

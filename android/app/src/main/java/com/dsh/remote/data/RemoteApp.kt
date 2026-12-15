@@ -37,6 +37,9 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 private const val UNGROUPED_KEY = "__ungrouped__"
 
@@ -61,6 +64,19 @@ data class UiNotice(
     val message: String,
 )
 
+/** 当前打开会话的缓存状态（仅在主线程读写）。 */
+private class OpenSessionCache(
+    val sessionId: String,
+    val workspacePath: String,
+    val token: Int,
+) {
+    var lastSeq: Long = 0L
+    /** 缓存文件已存在且成功解析。 */
+    var ready: Boolean = false
+    /** 首次下载或增量同步进行中，收到的 SSE 原始事件先缓冲。 */
+    var syncing: Boolean = true
+}
+
 /**
  * 全局单例状态持有者：连接信息、工作区、会话列表（含归档）、当前会话与消息、流式文本。
  * 页面只读这里的状态并调用这里的方法，不做任何网络细节。
@@ -72,11 +88,19 @@ object RemoteApp {
 
     private var api: Api? = null
     private var sse: SseClient? = null
+    @Volatile
     private var openSessionId: String? = null
     private var streamingAttempt: String? = null
     private var noticeSeq = 0L
     private var shownNoticeId = 0L
     private var messageLoadToken = 0
+    private var openCache: OpenSessionCache? = null
+    private val cachePendingEvents = ArrayList<JSONObject>()
+    private val cacheSeqBySession = ConcurrentHashMap<String, Long>()
+    /** 所有缓存文件读写串行化，保证增量追加与后续读取的顺序。 */
+    private val cacheExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "dsh-session-cache").apply { isDaemon = true }
+    }
 
     // ---------- 连接 ----------
 
@@ -116,6 +140,14 @@ object RemoteApp {
     var translationCacheBytes by mutableStateOf(0L)
         private set
     var translationCacheCount by mutableStateOf(0)
+        private set
+
+    /** 会话缓存（filesDir/tmp/sessions）的统计与清理状态。 */
+    var sessionCacheBytes by mutableStateOf(0L)
+        private set
+    var sessionCacheCount by mutableStateOf(0)
+        private set
+    var sessionCacheClearing by mutableStateOf(false)
         private set
 
     // ---------- 工作区 ----------
@@ -321,6 +353,7 @@ object RemoteApp {
         }
         refreshImageCacheStats()
         refreshTranslationCacheStats()
+        refreshSessionCacheStats()
     }
 
     /** 设置页「保存并重连」：先断开旧连接（清空列表 / 会话 / 图片内存缓存），再用新参数连接。 */
@@ -333,6 +366,7 @@ object RemoteApp {
         showSettings = true
         refreshImageCacheStats()
         refreshTranslationCacheStats()
+        refreshSessionCacheStats()
     }
 
     fun closeSettings() {
@@ -360,6 +394,8 @@ object RemoteApp {
         archivedLoading = false
         currentSession = null
         openSessionId = null
+        openCache = null
+        cachePendingEvents.clear()
         messages = emptyList()
         messagesLoading = false
         historyComplete = false
@@ -495,13 +531,21 @@ object RemoteApp {
         streamingAttempt = null
         clearAttachments()
         clearDeliverables()
-        loadMessages(session.id)
+        messageLoadToken += 1
+        val token = messageLoadToken
+        messagesLoading = true
+        val cache = OpenSessionCache(session.id, workspacePathOf(session), token)
+        openCache = cache
+        cachePendingEvents.clear()
+        loadCachedOrDownload(session, cache, token)
         loadDeliverables(session.id)
     }
 
     fun closeSession() {
         openSessionId = null
         currentSession = null
+        openCache = null
+        cachePendingEvents.clear()
         messages = emptyList()
         messagesLoading = false
         historyComplete = false
@@ -971,10 +1015,10 @@ object RemoteApp {
                 if (reconnected) {
                     refreshSessions()
                     refreshWorkspaces()
-                    val sessionId = openSessionId
-                    if (sessionId != null) {
-                        loadMessages(sessionId)
-                        loadDeliverables(sessionId)
+                    val session = currentSession
+                    if (session != null) {
+                        resyncCurrentSession(session)
+                        loadDeliverables(session.id)
                     }
                     if (showArchived) loadArchived()
                 }
@@ -1042,6 +1086,11 @@ object RemoteApp {
                     if (openSessionId == id) refreshDeliverables()
                     touchSession(id, message)
                 }
+            }
+            "session-event" -> {
+                val id = json.optString("sessionId")
+                val event = json.optJSONObject("event")
+                if (id.isNotEmpty() && event != null) onSessionEvent(id, event)
             }
             "delta" -> handleDelta(json)
             "delta-end" -> {
@@ -1281,28 +1330,285 @@ object RemoteApp {
         }
     }
 
-    private fun loadMessages(sessionId: String) {
-        val client = api ?: return
-        messageLoadToken += 1
-        val token = messageLoadToken
-        messagesLoading = true
-        historyComplete = false
-        historyLoading = false
+    private fun workspacePathOf(session: Session): String {
+        val workspaceId = session.workspaceId
+        if (!workspaceId.isNullOrBlank()) {
+            val path = workspaces.firstOrNull { it.id == workspaceId }?.path?.trim().orEmpty()
+            if (path.isNotEmpty()) return path
+        }
+        return session.cwd.trim()
+    }
+
+    private fun <T> cacheCall(block: () -> T): T = cacheExecutor.submit(Callable { block() }).get()
+
+    /**
+     * 点进会话时的入口：
+     * - 有缓存：先用缓存完整显示，再按缓存的 lastSeq 增量拉取缺失事件；
+     * - 无缓存：从 DSH 下载原始 session.v4.jsonl.zstd 落到 tmp/sessions（仅此时下载），再显示；
+     * - 下载/解析失败：回退到全量 messages 接口（至少保证页面完整）。
+     */
+    private fun loadCachedOrDownload(session: Session, cache: OpenSessionCache, token: Int) {
+        val client = api
+        val app = appContext
+        var handedOff = false
         scope.launch {
             try {
-                val page = client.messages(sessionId, 60)
+                var cached: ParsedSession? = null
+                var downloaded = false
+                if (app != null) {
+                    cached = try {
+                        withContext(Dispatchers.IO) {
+                            cacheCall { SessionStore.read(app, cache.workspacePath, session.id, SessionEvents.DEFAULT_TEXT_LIMIT) }
+                        }
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
+                if (cached == null && app != null && client != null) {
+                    try {
+                        val bytes = client.sessionFile(session.id)
+                        val parsed = withContext(Dispatchers.IO) { SessionEvents.parseZstd(bytes) }
+                        if (parsed != null) {
+                            val written = withContext(Dispatchers.IO) {
+                                cacheCall { SessionStore.writeFile(app, cache.workspacePath, session.id, bytes) }
+                            }
+                            if (written) {
+                                cached = parsed
+                                downloaded = true
+                            }
+                        }
+                    } catch (e: ApiException) {
+                        // 无会话文件 / 旧服务端：回退到 messages 接口
+                    }
+                }
+                if (token != messageLoadToken || openSessionId != session.id || openCache !== cache) return@launch
+                if (cached != null) {
+                    cache.ready = true
+                    cache.lastSeq = cached.lastSeq
+                    cacheSeqBySession[session.id] = cache.lastSeq
+                    applyCachedMessages(cached.messages)
+                    if (downloaded) {
+                        finishCacheSync(cache, token, emptyList())
+                    } else {
+                        syncCacheDelta(client, cache, token)
+                    }
+                } else {
+                    cache.ready = false
+                    cache.syncing = false
+                    handedOff = true
+                    loadMessagesFallback(session.id, token)
+                }
+            } finally {
+                if (!handedOff && token == messageLoadToken && openSessionId == session.id) messagesLoading = false
+            }
+        }
+    }
+
+    private suspend fun syncCacheDelta(client: Api?, cache: OpenSessionCache, token: Int) {
+        if (client == null) {
+            finishCacheSync(cache, token, emptyList())
+            return
+        }
+        val fetched = ArrayList<JSONObject>()
+        try {
+            var cursor = cache.lastSeq
+            var rounds = 0
+            while (rounds < 200) {
+                rounds += 1
+                val json = client.sessionEvents(cache.sessionId, cursor, 2000)
+                val array = json.optJSONArray("events") ?: break
+                for (index in 0 until array.length()) {
+                    array.optJSONObject(index)?.let { fetched.add(it) }
+                }
+                val next = json.optLong("cursor", cursor)
+                if (!json.optBoolean("hasMore", false) || next <= cursor) break
+                cursor = next
+            }
+        } catch (e: ApiException) {
+            if (token == messageLoadToken && openSessionId == cache.sessionId) {
+                notifyError("同步会话失败：" + e.message)
+            }
+        }
+        if (token != messageLoadToken || openSessionId != cache.sessionId || openCache !== cache) return
+        finishCacheSync(cache, token, fetched)
+    }
+
+    private fun finishCacheSync(cache: OpenSessionCache, token: Int, fetched: List<JSONObject>) {
+        if (token != messageLoadToken || openSessionId != cache.sessionId || openCache !== cache) return
+        val merged = HashMap<Long, JSONObject>()
+        for (event in fetched) {
+            val seq = SessionEvents.eventSeq(event)
+            if (seq > cache.lastSeq) merged[seq] = event
+        }
+        for (event in cachePendingEvents) {
+            val seq = SessionEvents.eventSeq(event)
+            if (seq > cache.lastSeq) merged[seq] = event
+        }
+        cachePendingEvents.clear()
+        cache.syncing = false
+        if (merged.isEmpty()) {
+            cacheSeqBySession[cache.sessionId] = cache.lastSeq
+            return
+        }
+        val ordered = merged.keys.sorted().map { merged.getValue(it) }
+        val maxSeq = ordered.maxOf { SessionEvents.eventSeq(it) }
+        if (maxSeq > cache.lastSeq) cache.lastSeq = maxSeq
+        cacheSeqBySession[cache.sessionId] = cache.lastSeq
+        val app = appContext
+        if (app != null && cache.ready) {
+            val lines = ordered.map { it.toString() }
+            val workspacePath = cache.workspacePath
+            val sessionId = cache.sessionId
+            cacheExecutor.execute { SessionStore.appendEvents(app, workspacePath, sessionId, lines) }
+        }
+        mergeParsedMessages(SessionEvents.messagesFromEvents(ordered))
+    }
+
+    /** 原始会话事件：当前打开的会话由缓存同步状态决定缓冲或立即追加。 */
+    private fun onSessionEvent(sessionId: String, event: JSONObject) {
+        val seq = SessionEvents.eventSeq(event)
+        if (seq <= 0L) return
+        if (openSessionId == sessionId) {
+            appendLiveRawEvent(sessionId, event)
+            return
+        }
+        appendBackgroundRawEvent(sessionId, event, seq)
+    }
+
+    /** SSE 实时事件：缓存就绪时按序增量追加进会话文件。 */
+    private fun appendLiveRawEvent(sessionId: String, event: JSONObject) {
+        val cache = openCache ?: return
+        if (cache.sessionId != sessionId) return
+        if (cache.syncing) {
+            cachePendingEvents.add(event)
+            return
+        }
+        if (!cache.ready) return
+        val seq = SessionEvents.eventSeq(event)
+        if (seq <= 0L || seq <= cache.lastSeq) return
+        val app = appContext ?: return
+        cache.lastSeq = seq
+        cacheSeqBySession[sessionId] = seq
+        val line = event.toString()
+        val workspacePath = cache.workspacePath
+        cacheExecutor.execute { SessionStore.appendEvents(app, workspacePath, sessionId, listOf(line)) }
+    }
+
+    /**
+     * 其他已缓存会话收到新事件时也增量追加（只在缓存文件已存在时写，不提前下载）。
+     * 若该会话此刻正好被点开，跳过任务，交给打开后的增量同步补齐，避免重复写入。
+     */
+    private fun appendBackgroundRawEvent(sessionId: String, event: JSONObject, seq: Long) {
+        val app = appContext ?: return
+        val known = cacheSeqBySession[sessionId]
+        if (known != null && seq <= known) return
+        val session = sessions.firstOrNull { it.id == sessionId }
+            ?: archivedSessions.firstOrNull { it.id == sessionId } ?: return
+        val workspacePath = workspacePathOf(session)
+        val line = event.toString()
+        cacheExecutor.execute {
+            if (openSessionId == sessionId) return@execute
+            val file = SessionStore.cacheFile(app, workspacePath, sessionId)
+            if (!file.isFile) return@execute
+            var last = cacheSeqBySession[sessionId]
+            if (last == null) {
+                val parsed = SessionStore.read(app, workspacePath, sessionId, SessionEvents.DEFAULT_TEXT_LIMIT)
+                last = parsed?.lastSeq ?: return@execute
+                cacheSeqBySession[sessionId] = last
+            }
+            if (seq <= last) return@execute
+            if (SessionStore.appendEvents(app, workspacePath, sessionId, listOf(line))) {
+                cacheSeqBySession[sessionId] = seq
+            }
+        }
+    }
+
+    private fun applyCachedMessages(cachedMessages: List<Message>) {
+        val known = cachedMessages.mapTo(HashSet()) { it.key }
+        val extras = messages.filter { it.local || !known.contains(it.key) }
+        messages = normalizeMessages(cachedMessages + extras)
+        historyComplete = true
+        preloadTranslations()
+    }
+
+    private fun mergeParsedMessages(parsed: List<Message>) {
+        val known = messages.mapTo(HashSet()) { it.key }
+        val additions = parsed.filter { !known.contains(it.key) }
+        if (additions.isEmpty()) return
+        messages = normalizeMessages(messages + additions)
+    }
+
+    private fun normalizeMessages(list: List<Message>): List<Message> {
+        val nonLocal = list.filterNot { it.local }.sortedWith(
+            compareBy<Message> { if (it.seq > 0L) 0 else 1 }.thenBy { it.seq },
+        )
+        val local = list.filter { it.local }
+        return (nonLocal + local).distinctBy { it.key }
+    }
+
+    private fun resyncCurrentSession(session: Session) {
+        val client = api ?: return
+        val cache = openCache
+        if (cache != null && cache.sessionId == session.id && cache.ready) {
+            if (cache.syncing) return
+            cache.syncing = true
+            cachePendingEvents.clear()
+            val token = messageLoadToken
+            scope.launch {
+                try {
+                    syncCacheDelta(client, cache, token)
+                } finally {
+                    if (token == messageLoadToken && openSessionId == session.id) messagesLoading = false
+                }
+            }
+        } else if (!messagesLoading) {
+            openSession(session)
+        }
+    }
+
+    /** 没有缓存文件可用的兜底：分页拉取全部历史消息（每次点进会话都全量同步）。 */
+    private fun loadMessagesFallback(sessionId: String, token: Int) {
+        val client = api ?: return
+        messagesLoading = true
+        scope.launch {
+            try {
+                val collected = ArrayList<Message>()
+                var before: Long? = null
+                var complete = false
+                var pages = 0
+                while (pages < 200) {
+                    pages += 1
+                    val page = client.messages(sessionId, 200, before)
+                    if (page.messages.isEmpty()) {
+                        complete = true
+                        break
+                    }
+                    collected.addAll(0, page.messages)
+                    if (!page.hasMore) {
+                        complete = true
+                        break
+                    }
+                    val oldest = page.messages.firstOrNull { it.seq > 0L }?.seq
+                    if (oldest == null || (before != null && oldest >= before)) {
+                        complete = true
+                        break
+                    }
+                    before = oldest
+                }
                 if (token == messageLoadToken && openSessionId == sessionId) {
-                    // 历史返回前刚发出的本地回显不能丢，等持久消息到达后再移除
-                    val known = page.messages.map { it.key }.toSet()
-                    val pending = messages.filter { it.local && !known.contains(it.key) }
-                    messages = if (pending.isEmpty()) page.messages else page.messages + pending
-                    historyComplete = !page.hasMore
+                    val fetchedKeys = collected.mapTo(HashSet()) { it.key }
+                    val maxSeq = collected.maxOfOrNull { it.seq } ?: 0L
+                    val extras = messages.filter { message ->
+                        message.local || (message.seq > maxSeq && !fetchedKeys.contains(message.key))
+                    }
+                    messages = normalizeMessages(collected + extras)
+                    historyComplete = complete
                     streamingText = null
                     streamingAttempt = null
                     preloadTranslations()
                 }
             } catch (e: ApiException) {
-                notifyError("加载消息失败：" + e.message)
+                if (token == messageLoadToken) notifyError("加载消息失败：" + e.message)
             } finally {
                 if (token == messageLoadToken) messagesLoading = false
             }
@@ -1441,6 +1747,57 @@ object RemoteApp {
                     if (!merged.containsKey(key)) merged[key] = value
                 }
                 translations = merged
+            }
+        }
+    }
+
+    /** 重新统计 tmp/sessions 下的会话数/占用（IO 线程）。 */
+    fun refreshSessionCacheStats() {
+        val app = appContext ?: return
+        scope.launch {
+            val stats = withContext(Dispatchers.IO) { SessionStore.stats(app) }
+            sessionCacheCount = stats.first
+            sessionCacheBytes = stats.second
+        }
+    }
+
+    /**
+     * 设置页「清除服务端不存在的会话文件」：
+     * 先向服务端拉取全部会话（含归档、未分组），再删除缓存里对应 id 已不存在的会话目录。
+     * 拉取失败时不做任何删除。
+     */
+    fun clearMissingSessionCaches() {
+        val app = appContext ?: return
+        val client = api
+        if (client == null) {
+            notifyError("未连接，无法获取服务端会话列表")
+            return
+        }
+        if (sessionCacheClearing) return
+        sessionCacheClearing = true
+        scope.launch {
+            try {
+                val ids = client.sessions(archived = true, all = true).mapTo(HashSet()) { it.id }
+                val cleaned = withContext(Dispatchers.IO) {
+                    cacheCall { SessionStore.deleteOrphans(app, ids) }
+                }
+                val iterator = cacheSeqBySession.keys.iterator()
+                while (iterator.hasNext()) {
+                    if (!ids.contains(iterator.next())) iterator.remove()
+                }
+                val open = openCache
+                if (open != null && !ids.contains(open.sessionId)) open.ready = false
+                refreshSessionCacheStats()
+                notifyError(
+                    "已清除 " + cleaned.sessions.toString() + " 个服务端不存在的会话缓存（" +
+                        formatBytes(cleaned.bytes) + "）",
+                )
+            } catch (e: ApiException) {
+                notifyError("清除会话缓存失败：" + e.message)
+            } catch (e: Exception) {
+                notifyError("清除会话缓存失败：" + (e.message ?: e.javaClass.simpleName))
+            } finally {
+                sessionCacheClearing = false
             }
         }
     }

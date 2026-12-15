@@ -103,5 +103,8 @@ dependencies {
     // 二维码扫描（CaptureActivity + zxing core），用于连接页/设置页扫码。
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 
+    // zstd 解压/压缩：解析并增量续写 DSH 原始会话文件 session.v4.jsonl.zstd。
+    implementation("com.github.luben:zstd-jni:1.5.7-4@aar")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
