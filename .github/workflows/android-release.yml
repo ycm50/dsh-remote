@@ -115,6 +115,22 @@ jobs:
           test -f artifacts/plugin/index.js
           test -f artifacts/plugin/lib/server.js
 
+          # DSH「添加插件」的 URL 安装只接受 git 仓库或 npm tarball；zip 不支持，所以同时产出 .tgz。
+          npm pack --pack-destination artifacts >/dev/null
+          TARBALL="artifacts/local-dsh-remote-${VERSION}.tgz"
+          test -f "$TARBALL"
+          mv "$TARBALL" "artifacts/dsh-remote-plugin-${VERSION}.tgz"
+          echo "npm tarball 内容："
+          # 先把列表读进变量，避免 tar | grep -q 提前关管道导致 tar SIGPIPE（write error）失败。
+          TAR_LIST=$(tar -tzf "artifacts/dsh-remote-plugin-${VERSION}.tgz")
+          printf '%s\n' "$TAR_LIST"
+          if printf '%s\n' "$TAR_LIST" | grep -Eq '(^|/)(android|tmpscripts|\.github|\.git)(/|$)'; then
+            echo "::error::npm tarball unexpectedly contains android or dev files"
+            exit 1
+          fi
+          printf '%s\n' "$TAR_LIST" | grep -x 'package/package.json' >/dev/null
+          printf '%s\n' "$TAR_LIST" | grep -x 'package/index.js' >/dev/null
+
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -122,6 +138,7 @@ jobs:
           path: |
             artifacts/*.apk
             artifacts/*.zip
+            artifacts/*.tgz
             artifacts/mapping.txt
           if-no-files-found: error
 
@@ -149,5 +166,6 @@ jobs:
           files: |
             artifacts/*.apk
             artifacts/*.zip
+            artifacts/*.tgz
           fail_on_unmatched_files: true
           generate_release_notes: true
